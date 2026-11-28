@@ -6,7 +6,7 @@
 //! any trust anchor (Go uses `InsecureSkipVerify` plus
 //! `VerifyPeerCertificate`).
 
-use rand::RngCore;
+use rand::TryRng;
 use rcgen::{
     CertificateParams, DistinguishedName, DnType, ExtendedKeyUsagePurpose, IsCa, KeyPair,
     KeyUsagePurpose, SerialNumber,
@@ -55,7 +55,9 @@ pub fn generate_self_signed_cert(common_name: &str) -> Result<SelfSignedCert, Ce
     // Go picks a random 128-bit serial number; keep it positive by clearing
     // the top bit (x509 requires positive serials).
     let mut serial = [0u8; 16];
-    rand::rngs::OsRng.fill_bytes(&mut serial);
+    rand::rngs::SysRng
+        .try_fill_bytes(&mut serial)
+        .expect("operating system RNG failed");
     serial[0] &= 0x7f;
 
     let now = OffsetDateTime::now_utc();

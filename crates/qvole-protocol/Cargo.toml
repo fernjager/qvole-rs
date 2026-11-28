@@ -9,7 +9,7 @@ description = "Relay exchange, hole punching, QUIC transport, and utilities (por
 qvole-spake2 = { path = "../qvole-spake2" }
 # `time` for local-offset wall-clock timestamps matching Go's time.Now().
 time = { version = "0.3", features = ["local-offset", "formatting"] }
-rand = "0.8"
+rand = "0.10"
 thiserror = "2"
 tokio = { version = "1", features = ["net", "time", "sync", "rt", "macros", "io-util"] }
 tokio-util = { version = "0.7", features = ["rt"] }

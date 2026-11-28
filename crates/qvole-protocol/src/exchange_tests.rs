@@ -250,7 +250,9 @@ fn process_confirm_msg_wrong_key() {
     let hex_payload = hex::to_hex_lower(&payload);
 
     let mut wrong_key = [0u8; 32];
-    rand::rngs::OsRng.fill_bytes(&mut wrong_key);
+    rand::rngs::SysRng
+        .try_fill_bytes(&mut wrong_key)
+        .expect("operating system RNG failed");
 
     let err = process_confirm_msg(
         &hex_payload,
@@ -701,7 +703,7 @@ fn fingerprint_substitution_is_rejected() {
 /// evict and keep answering.
 #[tokio::test]
 async fn register_and_exchange_candidate_cap_bounds_guesses() {
-    use rand::RngCore;
+    use rand::TryRng;
 
     const ROOM: &str = "capt";
     let relay = bind_udp().await;
@@ -753,7 +755,9 @@ async fn register_and_exchange_candidate_cap_bounds_guesses() {
             flooded = true;
             for _ in 0..MAX_CANDIDATES * 4 {
                 let mut fp = [0u8; FINGERPRINT_SIZE];
-                rand::rngs::OsRng.fill_bytes(&mut fp);
+                rand::rngs::SysRng
+                    .try_fill_bytes(&mut fp)
+                    .expect("operating system RNG failed");
                 let payload = [points.as_slice(), &fp].concat();
                 let msg = format!("MSGD spake2 {}\n", hex::to_hex_lower(&payload));
                 let _ = relay.send_to(msg.as_bytes(), src).await;

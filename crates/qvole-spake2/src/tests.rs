@@ -152,11 +152,13 @@ fn test_spake2_compute_weierstrass_y_nil_return() {
 #[test]
 fn test_spake2_hash_to_curve_retry_on_zero_x() {
     use p256::elliptic_curve::sec1::{FromSec1Point, ToSec1Point};
-    use rand_core::RngCore;
+    use rand::TryRng;
 
     let mut seed = [0u8; 32];
     for _ in 0..100 {
-        rand_core::OsRng.fill_bytes(&mut seed);
+        rand::rngs::SysRng
+            .try_fill_bytes(&mut seed)
+            .expect("operating system RNG failed");
         let pt = crate::hash_to_curve(&seed);
         let (x, _y) = affine_coords(&pt);
         assert!(

@@ -9,8 +9,8 @@ description = "UDP relay server with rooms, cookies, and rate limiting (port of 
 qvole-protocol = { path = "../qvole-protocol" }
 # Multi-consumer bounded channel for the packet queue (Go: one chan ranged by
 # N workers; flume Receiver clones share the queue).
-flume = "0.11"
-rand = "0.8"
+flume = "0.12"
+rand = "0.10"
 tokio = { version = "1", features = ["macros", "net", "time", "sync", "rt"] }
 tokio-util = { version = "0.7", features = ["rt"] }
 

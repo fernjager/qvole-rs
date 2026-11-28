@@ -7,7 +7,7 @@
 
 use std::time::Duration;
 
-use rand::RngCore;
+use rand::TryRng;
 use tokio::net::UdpSocket;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
@@ -101,7 +101,9 @@ pub fn start_hole_punching(
         let mut payloads: Vec<Vec<u8>> = Vec::with_capacity(PUNCH_PAYLOAD_SIZES.len());
         for &sz in &PUNCH_PAYLOAD_SIZES {
             let mut p = vec![0u8; sz];
-            rand::rngs::OsRng.fill_bytes(&mut p);
+            rand::rngs::SysRng
+                .try_fill_bytes(&mut p)
+                .expect("operating system RNG failed");
             payloads.push(p);
         }
 

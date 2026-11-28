@@ -13,7 +13,7 @@ use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::time::{Duration, Instant};
 
-use rand::RngCore;
+use rand::TryRng;
 use tokio::net::UdpSocket;
 use tokio_util::sync::CancellationToken;
 
@@ -332,7 +332,9 @@ pub fn build_confirm_payload(
 ) -> Result<Vec<u8>, ExchangeError> {
     let aad = spake2::session_aad(my_point, peer_point);
     let mut confirm_nonce = [0u8; CONFIRM_NONCE_SIZE];
-    rand::rngs::OsRng.fill_bytes(&mut confirm_nonce);
+    rand::rngs::SysRng
+        .try_fill_bytes(&mut confirm_nonce)
+        .expect("operating system RNG failed");
     let confirm = spake2::compute_confirm(
         confirm_key,
         my_point,
@@ -362,7 +364,9 @@ pub fn build_confirm_payload(
     cp.extend_from_slice(&enc_addr);
     if cp.len() < CONFIRM_PAYLOAD_SIZE {
         let mut pad = vec![0u8; CONFIRM_PAYLOAD_SIZE - cp.len()];
-        rand::rngs::OsRng.fill_bytes(&mut pad);
+        rand::rngs::SysRng
+            .try_fill_bytes(&mut pad)
+            .expect("operating system RNG failed");
         cp.extend_from_slice(&pad);
     }
     Ok(cp)

@@ -9,10 +9,10 @@ description = "SPAKE2 key agreement and shared-code handling (port of qvole spak
 test-util = []
 
 [dependencies]
-# rand_core 0.6 supplies the stateless `OsRng` used for ephemeral bytes. The
-# p256 0.14 tree has its own rand_core 0.10 internally, but this crate never
-# passes a caller-supplied RNG into p256, so the two versions do not mix.
-rand_core = { version = "0.6", features = ["std"] }
+# `rand` supplies the stateless `SysRng` used for ephemeral bytes. The p256
+# 0.14 tree uses the same rand_core 0.10 generation internally, so there is
+# only one rand_core in the tree.
+rand = "0.10"
 p256 = { version = "0.14", features = ["arithmetic"] }
 sha2 = "0.11"
 # primeorder is already in the tree via p256; referenced directly for the
@@ -27,4 +27,3 @@ thiserror = "2"
 
 [dev-dependencies]
 hex = "0.4"
-rand_core = { version = "0.6", features = ["std"] }

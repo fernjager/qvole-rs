@@ -63,7 +63,7 @@ pub(crate) mod bytes32 {
     }
 }
 use primeorder::PrimeCurveParams;
-use rand_core::RngCore;
+use rand::TryRng;
 use sha2::{Digest, Sha256};
 use zeroize::Zeroize;
 
@@ -245,9 +245,13 @@ pub struct State {
 /// Port of `NewState`.
 pub fn new_state(password: &str) -> Result<State, Error> {
     let mut priv_m = [0u8; 32];
-    rand_core::OsRng.fill_bytes(&mut priv_m);
+    rand::rngs::SysRng
+        .try_fill_bytes(&mut priv_m)
+        .expect("operating system RNG failed");
     let mut priv_n = [0u8; 32];
-    rand_core::OsRng.fill_bytes(&mut priv_n);
+    rand::rngs::SysRng
+        .try_fill_bytes(&mut priv_n)
+        .expect("operating system RNG failed");
 
     let scalar_m = reduce_mod_n(&priv_m);
     let scalar_n = reduce_mod_n(&priv_n);
@@ -536,7 +540,9 @@ fn new_gcm(key: &[u8]) -> Result<Aes256Gcm, Error> {
 pub fn encrypt_metadata(key: &[u8], aad: &[u8], data: &[u8]) -> Result<Vec<u8>, Error> {
     let gcm = new_gcm(key)?;
     let mut nonce_bytes = [0u8; 12];
-    rand_core::OsRng.fill_bytes(&mut nonce_bytes);
+    rand::rngs::SysRng
+        .try_fill_bytes(&mut nonce_bytes)
+        .expect("operating system RNG failed");
     let nonce = Nonce::from(nonce_bytes);
     let ct = gcm
         .encrypt(&nonce, Payload { msg: data, aad })

@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 use flume::bounded;
 use qvole_protocol::env::{env_duration_ms, env_int};
 use qvole_protocol::logger::{LOG_RELAY, bold};
-use rand::RngCore;
+use rand::TryRng;
 use tokio::net::UdpSocket;
 use tokio_util::sync::CancellationToken;
 
@@ -1446,7 +1446,9 @@ mod tests;
 /// Port of `rand.Read` cookie generation (16 random bytes).
 fn random_cookie() -> [u8; PENDING_COOKIE_BYTES] {
     let mut cb = [0u8; PENDING_COOKIE_BYTES];
-    rand::rngs::OsRng.fill_bytes(&mut cb);
+    rand::rngs::SysRng
+        .try_fill_bytes(&mut cb)
+        .expect("operating system RNG failed");
     cb
 }
 

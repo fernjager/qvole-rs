@@ -2,7 +2,7 @@
 //!
 //! Port of `internal/util/code.go`.
 
-use rand_core::RngCore;
+use rand::TryRng;
 use sha2::{Digest, Sha256};
 
 use crate::{Error, words};
@@ -41,10 +41,11 @@ pub(crate) fn rand_int(max: usize) -> Result<usize, Error> {
     }
     // Largest multiple of max that fits in uint16
     let limit = (65536 / max) * max;
-    let mut rng = rand_core::OsRng;
+    let mut rng = rand::rngs::SysRng;
     let mut b = [0u8; 2];
     loop {
-        rng.fill_bytes(&mut b);
+        rng.try_fill_bytes(&mut b)
+            .expect("operating system RNG failed");
         let v = u16::from_be_bytes(b) as usize;
         if v < limit {
             return Ok(v % max);
