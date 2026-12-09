@@ -14,7 +14,9 @@ thiserror = "2"
 tokio = { version = "1", features = ["net", "time", "sync", "rt", "macros", "io-util"] }
 tokio-util = { version = "0.7", features = ["rt"] }
 quinn = "0.11.11"
-rustls = "0.23.44"
+# aws_lc_rs (a default feature, stated explicitly) provides X25519MLKEM768;
+# the ring provider has no ML-KEM.
+rustls = { version = "0.23.44", features = ["aws_lc_rs"] }
 rustls-pki-types = "1.15.1"
 rustls-webpki = "0.103.15"
 rcgen = "0.14.10"

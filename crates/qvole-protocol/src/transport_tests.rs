@@ -67,7 +67,7 @@ fn tls_configs_alpn() {
     assert_eq!(
         client.alpn_protocols,
         vec![ALPN.to_vec()],
-        "expected NextProtos [\"qvole-v0.2\"]"
+        "expected NextProtos [\"qvole-v0.3\"]"
     );
 
     let server = server_tls_config(&cert, &fp).expect("server tls config");
@@ -404,4 +404,99 @@ async fn quinn_stream_exchange_in_process() {
     assert!(ok, "server read failed");
     assert_eq!(line, b"CLIENT-HELLO\n");
     assert_eq!(reply, b"SERVER-REPLY\n");
+}
+
+// --- Post-quantum key exchange (Go `TestTLSConfig_*PostQuantum*`) ---
+
+/// Drive an in-memory TLS 1.3 handshake between `client` and `server` to
+/// completion. Returns the client connection or the first error.
+fn tls_handshake(
+    client: rustls::ClientConfig,
+    server: rustls::ServerConfig,
+) -> Result<rustls::ClientConnection, TlsError> {
+    let name = ServerName::try_from("qvole").unwrap();
+    let mut c = rustls::ClientConnection::new(Arc::new(client), name)?;
+    let mut s = rustls::ServerConnection::new(Arc::new(server))?;
+    for _ in 0..16 {
+        let mut buf = Vec::new();
+        while c.wants_write() {
+            c.write_tls(&mut buf).unwrap();
+        }
+        if !buf.is_empty() {
+            s.read_tls(&mut buf.as_slice()).unwrap();
+            s.process_new_packets()?;
+        }
+        let mut buf = Vec::new();
+        while s.wants_write() {
+            s.write_tls(&mut buf).unwrap();
+        }
+        if !buf.is_empty() {
+            c.read_tls(&mut buf.as_slice()).unwrap();
+            c.process_new_packets()?;
+        }
+        if !c.is_handshaking() && !s.is_handshaking() {
+            return Ok(c);
+        }
+    }
+    panic!("handshake did not complete");
+}
+
+/// A classical-only (ring: X25519/P-256/P-384) provider, standing in for
+/// qvole-rs <= 0.2.8 or any peer without ML-KEM.
+fn classical_provider() -> Arc<CryptoProvider> {
+    Arc::new(rustls::crypto::ring::default_provider())
+}
+
+#[test]
+fn tls_negotiates_post_quantum_hybrid() {
+    let sc = generate_self_signed_cert("server").unwrap();
+    let cc = generate_self_signed_cert("client").unwrap();
+    let conn = tls_handshake(
+        client_tls_config(&cc, &sc.fingerprint).unwrap(),
+        server_tls_config(&sc, &cc.fingerprint).unwrap(),
+    )
+    .expect("handshake");
+    let group = conn.negotiated_key_exchange_group().expect("kx group");
+    assert_eq!(group.name(), rustls::NamedGroup::X25519MLKEM768);
+}
+
+#[test]
+fn tls_rejects_classical_only_client() {
+    let sc = generate_self_signed_cert("server").unwrap();
+    let cc = generate_self_signed_cert("client").unwrap();
+    let classical_client = rustls::ClientConfig::builder_with_provider(classical_provider())
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .unwrap()
+        .dangerous()
+        .with_custom_certificate_verifier(Arc::new(PinnedServerVerifier::new(sc.fingerprint)))
+        .with_client_auth_cert(
+            vec![CertificateDer::from(cc.der.clone())],
+            PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(cc.key.clone())),
+        )
+        .unwrap();
+    let res = tls_handshake(
+        classical_client,
+        server_tls_config(&sc, &cc.fingerprint).unwrap(),
+    );
+    assert!(res.is_err(), "server accepted a classical-only client");
+}
+
+#[test]
+fn tls_rejects_classical_only_server() {
+    let sc = generate_self_signed_cert("server").unwrap();
+    let cc = generate_self_signed_cert("client").unwrap();
+    let classical_server = rustls::ServerConfig::builder_with_provider(classical_provider())
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .unwrap()
+        .with_client_cert_verifier(Arc::new(PinnedClientVerifier::new(cc.fingerprint)))
+        .with_single_cert(
+            vec![CertificateDer::from(sc.der.clone())],
+            PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(sc.key.clone())),
+        )
+        .unwrap();
+    let res = tls_handshake(
+        client_tls_config(&cc, &sc.fingerprint).unwrap(),
+        classical_server,
+    );
+    assert!(res.is_err(), "client accepted a classical-only server");
 }

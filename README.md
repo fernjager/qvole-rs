@@ -28,7 +28,7 @@ This port is wire-compatible with the Go implementation and mirrors its layout
 module for module. It targets Linux and macOS; Windows is not supported.
 
 Initial baseline: qvole-go
-[`v0.2.8`](https://github.com/fernjager/qvole/releases/tag/v0.2.8).
+[`v0.3.0`](https://github.com/fernjager/qvole/releases/tag/v0.3.0).
 
 ## Quick Start
 
@@ -87,11 +87,14 @@ cargo build --release          # binary at target/release/qvole
 qvole composes three well-understood primitives:
 
 - **SPAKE2 (password-authenticated key exchange).** Each peer sends a blinded
-  P-256 point and the pair derives a shared secret that nobody else can
+  P-384 point and the pair derives a shared secret that nobody else can
   compute, not even the relay. The code *is* the credential, and after the
   handshake its role is done.
 - **QUIC over UDP.** One socket carries multiple independent streams with
   TLS 1.3 built in, so every connection is always encrypted and authenticated.
+  The key exchange is the hybrid post-quantum `X25519MLKEM768` (rustls with the
+  `aws-lc-rs` provider), so recorded traffic stays private even against a
+  future quantum computer.
 - **UDP hole punching.** Both peers send to each other's external address at
   once; each outbound packet opens a pinhole that lets the other side's packet
   through. This is the same NAT traversal technique used by video calls.
@@ -110,13 +113,22 @@ Full specifications live upstream:
 ## Security posture
 
 Neither implementation is fully constant-time. Both build on constant-time
-elliptic-curve backends (Go's `nistec` and the `p256` crate's formulas), but
-each still routes some secret-derived values through vartime helpers: Go uses
-`math/big` for scalar reductions and comparisons, while this port uses
-`from_repr_vartime`, `is_zero_vartime`, and a value-dependent branch in
-`reduce_mod_n`. The `p256` crate also warns that its constant-time behavior has
-not been verified at the assembly level on common CPUs. The port does not claim
-a timing advantage over Go.
+elliptic-curve backends (Go's `nistec` and the `p384` crate's `fiat-crypto`
+field arithmetic), but each still routes some secret-derived values through
+vartime helpers: Go uses `math/big` for scalar reductions and comparisons,
+while this port uses `from_repr_vartime` and `is_zero_vartime`. (Wide scalar
+reduction uses `crypto-bigint`'s `rem`, which is constant-time in the
+dividend.) Neither crate's constant-time behavior has been verified at the
+assembly level on common CPUs. The port does not claim a timing advantage
+over Go.
+
+> **December 2026:** NSA, NIST, Anthropic and OpenAI have warned of newly found
+> weaknesses in widely used public-key algorithms. 256-bit elliptic curves such
+> as P-256 are suspected but not confirmed. In response, protocol 0.3 moves
+> SPAKE2 and the certificates to P-384, and data encryption relies on ML-KEM,
+> which is stated to be unaffected. Generated codes remain the safest choice.
+> See the upstream
+> [SECURITY.md](https://github.com/fernjager/qvole/blob/main/SECURITY.md#post-quantum-and-elliptic-curve-status).
 
 ## Limitations
 
@@ -165,10 +177,10 @@ macOS (Apple Silicon).
   `tokio::sync::mpsc` channels (`flume` for the relay's multi-consumer queue),
   and `CancellationToken`.
 - quic-go becomes [quinn](https://github.com/quinn-rs/quinn); `crypto/tls`
-  becomes rustls; certificates are generated with `rcgen` and `x509-cert`
+  becomes rustls (`aws-lc-rs` provider, for ML-KEM); certificates are generated with `rcgen` and `x509-cert`
   instead of `crypto/x509`.
-- SPAKE2 uses the `p256` crate's typed `Scalar`/`ProjectivePoint` API; Go
-  drives `crypto/elliptic` with `math/big` scalars (its P-256 curve arithmetic
+- SPAKE2 uses the `p384` crate's typed `Scalar`/`ProjectivePoint` API; Go
+  drives `crypto/elliptic` with `math/big` scalars (its P-384 curve arithmetic
   is itself constant-time via `nistec`).
 - CLI flag parsing is a small hand-rolled parser that reproduces Go's `flag`
   package semantics (usage text, error strings, exit codes) instead of using a
@@ -179,14 +191,17 @@ macOS (Apple Silicon).
 
 ### Wire compatibility
 
-The relay protocol, ALPN (`qvole-v0.2`), TLS 1.3 settings, SPAKE2/P-256
+The relay protocol, ALPN (`qvole-v0.3`), TLS 1.3 settings (including the
+`X25519MLKEM768`-only key exchange and ECDSA P-384 certificates), SPAKE2/P-384
 exchange, and SHA-256 certificate-fingerprint pinning all match the Go
-implementation (protocol 0.2). Certificate serial numbers differ from Go's random 128-bit
+implementation (protocol 0.3). The SPAKE2 golden vectors in
+`crates/qvole-spake2/src/tests.rs` are the ones pinned by Go's
+`TestSPAKE2_GoldenVectors`. Certificate serial numbers differ from Go's random 128-bit
 serial, which is not observable under fingerprint pinning.
 
 ### Behavioral differences from the pinned Go reference
 
-As of the v0.2.8 baseline, the relay hardening, `exec` stdin half-close,
+As of the v0.3.0 baseline, the relay hardening, `exec` stdin half-close,
 `PasswordToScalar`, `pipe` stats teardown, and atomic `Debug` fixes are present
 in both implementations, so they are no longer differences.
 
@@ -249,7 +264,7 @@ value. The points below are relative to the **pinned reference commit** above.
   wire change.
 - **Lockstep maintenance.** The port tracks a pinned Go commit, so protocol or
   behavior changes must be carried across both codebases by hand. At the
-  v0.2.8 baseline the two are behaviorally aligned except for the
+  v0.3.0 baseline the two are behaviorally aligned except for the
   stream-announcement asymmetry above.
 
 In short: prefer the Go implementation for cross-platform use, prebuilt

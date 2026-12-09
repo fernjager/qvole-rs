@@ -6,6 +6,24 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 Versions follow the upstream Go release line.
 
+## [0.3.0] - 2026-12-09
+
+Protocol 0.3 (ALPN `qvole-v0.3`), matching qvole-go. Not compatible with 0.2:
+mismatched peers time out during the exchange.
+
+### Security
+
+- Move SPAKE2 and TLS certificates from P-256 to P-384 (`p256` → `p384`),
+  byte-compatible with qvole-go (golden vectors pinned in tests).
+- Require the hybrid post-quantum TLS key exchange `X25519MLKEM768`, switching
+  the rustls provider from `ring` to `aws-lc-rs`. Previously this port
+  negotiated classical X25519, even with Go peers.
+
+### Changed
+
+- `p256` and its unused ECDSA dependencies leave the tree; `p384` adds
+  `fiat-crypto`.
+
 ## [0.2.8] - 2026-11-27
 
 ### Changed

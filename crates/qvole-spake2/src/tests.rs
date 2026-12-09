@@ -3,14 +3,15 @@
 //! package tests in `spake2/spake2_test.go` and `internal/util/code_test.go`).
 
 use crate::code::{generate_code, is_generated_code, nameplate, rand_int};
-use crate::spake2::bytes32;
+use crate::spake2::bytes48;
 use crate::spake2::{
-    MOD_P, ORDER_N, affine_coords, compute_confirm, compute_weierstrass_y, derive_session_key,
-    generator_points, new_state, password_to_scalar, point_from_xy, verify_confirm, zero_bytes,
+    MOD_P, ORDER_N, POINT_LEN, WIDE_LEN, affine_coords, compute_confirm, compute_weierstrass_y,
+    derive_session_key, generator_points, new_state, new_state_with_scalars, password_to_scalar,
+    point_from_xy, verify_confirm, zero_bytes,
 };
 use crate::words::code_words;
-use p256::elliptic_curve::ff::Field;
-use p256::{AffinePoint, ProjectivePoint, Scalar, U256};
+use p384::elliptic_curve::ff::Field;
+use p384::{AffinePoint, ProjectivePoint, Scalar, U384};
 
 /// Port of `TestSPAKE2_Destroy_ZerosFields`.
 #[test]
@@ -104,11 +105,11 @@ fn test_spake2_no_offline_oracle() {
 fn test_spake2_new_state_empty_password() {
     let s = new_state("").unwrap();
     let bm = s.blinded_bytes_m();
-    assert_eq!(bm.len(), 65);
+    assert_eq!(bm.len(), POINT_LEN);
     assert_eq!(bm[0], 0x04);
     assert_on_curve(&s.blinded_m.0, &s.blinded_m.1);
     let bn = s.blinded_bytes_n();
-    assert_eq!(bn.len(), 65);
+    assert_eq!(bn.len(), POINT_LEN);
     assert_eq!(bn[0], 0x04);
     assert_on_curve(&s.blinded_n.0, &s.blinded_n.1);
 }
@@ -122,7 +123,7 @@ fn assert_on_curve(x: &crate::spake2::FieldElement, y: &crate::spake2::FieldElem
 #[test]
 fn test_spake2_compute_weierstrass_y_rhs_zero() {
     use crate::spake2::FieldElement;
-    // x=0 and x=1: P-256's rhs may or may not be a square; Go only logs.
+    // x=0 and x=1: the rhs may or may not be a square; Go only logs.
     let _ = compute_weierstrass_y(&FieldElement::from(0u64));
     let _ = compute_weierstrass_y(&FieldElement::from(1u64));
 
@@ -151,7 +152,7 @@ fn test_spake2_compute_weierstrass_y_nil_return() {
 /// Port of `TestSPAKE2_HashToCurve_RetryOnZeroX`.
 #[test]
 fn test_spake2_hash_to_curve_retry_on_zero_x() {
-    use p256::elliptic_curve::sec1::{FromSec1Point, ToSec1Point};
+    use p384::elliptic_curve::sec1::{FromSec1Point, ToSec1Point};
     use rand::TryRng;
 
     let mut seed = [0u8; 32];
@@ -168,7 +169,7 @@ fn test_spake2_hash_to_curve_retry_on_zero_x() {
         );
         let enc = pt.to_sec1_point(false);
         assert!(
-            p256::AffinePoint::from_sec1_point(&enc)
+            p384::AffinePoint::from_sec1_point(&enc)
                 .into_option()
                 .is_some(),
             "HashToCurve returned point not on curve for seed {}",
@@ -393,22 +394,22 @@ fn test_nameplate_different_codes() {
     assert_ne!(nameplate("code-a"), nameplate("code-b"));
 }
 
-/// Check that `MOD_P` / `ORDER_N` match the `p256` crate's own arithmetic.
-/// The `p256` 0.14 tree does not export the raw modulus/order constants, so
-/// instead verify that reduction by our constants agrees with p256's native
+/// Check that `MOD_P` / `ORDER_N` match the `p384` crate's own arithmetic.
+/// The `p384` 0.14 tree does not export the raw modulus constant, so
+/// instead verify that reduction by our constants agrees with p384's native
 /// modular addition on values chosen to force the wrap: (p-2) + 3 == 1 (mod p)
 /// and (N-2) + 3 == 1 (mod N).
 #[test]
-fn test_curve_constants_match_p256() {
-    let two = U256::from(2u32);
-    let three = U256::from(3u32);
+fn test_curve_constants_match_p384() {
+    let two = U384::from(2u32);
+    let three = U384::from(3u32);
 
-    // Field prime: p256's own field addition must equal reduction by MOD_P.
+    // Field prime: p384's own field addition must equal reduction by MOD_P.
     let pm2 = MOD_P.wrapping_sub(&two);
-    let a = bytes32::to_fe(&pm2.to_be_bytes());
-    let b = bytes32::to_fe(&three.to_be_bytes());
+    let a = bytes48::to_fe(&pm2.to_be_bytes());
+    let b = bytes48::to_fe(&three.to_be_bytes());
     let c = a + b;
-    let sum = pm2.wrapping_add(&three); // p + 1, no 256-bit overflow
+    let sum = pm2.wrapping_add(&three); // p + 1, no 384-bit overflow
     let expected = if sum >= MOD_P {
         sum.wrapping_sub(&MOD_P)
     } else {
@@ -416,16 +417,16 @@ fn test_curve_constants_match_p256() {
     };
     assert_eq!(
         c,
-        bytes32::to_fe(&expected.to_be_bytes()),
-        "MOD_P does not match p256's field prime"
+        bytes48::to_fe(&expected.to_be_bytes()),
+        "MOD_P does not match p384's field prime"
     );
 
-    // Group order: p256's own scalar addition must equal reduction by ORDER_N.
+    // Group order: p384's own scalar addition must equal reduction by ORDER_N.
     let nm2 = ORDER_N.wrapping_sub(&two);
-    let a = bytes32::to_scalar(&nm2.to_be_bytes());
-    let b = bytes32::to_scalar(&three.to_be_bytes());
+    let a = bytes48::to_scalar(&nm2.to_be_bytes());
+    let b = bytes48::to_scalar(&three.to_be_bytes());
     let c = a + b;
-    let sum = nm2.wrapping_add(&three); // N + 1, no 256-bit overflow
+    let sum = nm2.wrapping_add(&three); // N + 1, no 384-bit overflow
     let expected = if sum >= ORDER_N {
         sum.wrapping_sub(&ORDER_N)
     } else {
@@ -433,8 +434,8 @@ fn test_curve_constants_match_p256() {
     };
     assert_eq!(
         c,
-        bytes32::to_scalar(&expected.to_be_bytes()),
-        "ORDER_N does not match p256's group order"
+        bytes48::to_scalar(&expected.to_be_bytes()),
+        "ORDER_N does not match p384's group order"
     );
 }
 
@@ -488,38 +489,78 @@ fn test_spake2_session_key_binds_fingerprints() {
     assert_ne!(ck1, ck3, "peer fingerprint must be bound into the key");
 }
 
-/// The M and N generators are derived by hash-and-increment, so a change in
-/// the field arithmetic (for example a different square-root root) would
-/// silently break wire compatibility with the Go implementation. Pin the
-/// coordinates produced by the Go reference.
+/// Protocol 0.3 (P-384) golden vectors, generated by and pinned in the Go
+/// reference (`TestSPAKE2_GoldenVectors`). Any change to hash-to-curve (for
+/// example a different square root), the password KDF, wide scalar
+/// reduction, point encoding or shared-secret encoding breaks wire
+/// compatibility with Go and must fail here.
 #[test]
-fn test_spake2_generators_match_go_reference() {
+fn test_spake2_golden_vectors_match_go_reference() {
     let (m, n) = generator_points();
-    let expected = [
-        (
-            "M",
-            m,
-            "e476bf7df49cbba2a13e29cbe1ae225f0e0f8c95449e76fbfe06a5b36c5612d1",
-            "686860816d159579e2d0752eeb32c74a65787ed2b03d055ee0b3fc48968c675b",
-        ),
-        (
-            "N",
-            n,
-            "bf5b68fe008d0487c50f3549e84fbd1496b2974a86219ff4cdb4ca87a79332ed",
-            "b3261fa6d53f9e7e6db06076d2096a37f9b8f5dad57ec408547ea1cc45320859",
-        ),
-    ];
-    for (label, point, want_x, want_y) in expected {
-        let (x, y) = affine_coords(&point);
-        assert_eq!(
-            hex::encode(bytes32::fe_to_bytes(&x)),
-            want_x,
-            "{label}x differs from the Go reference"
-        );
-        assert_eq!(
-            hex::encode(bytes32::fe_to_bytes(&y)),
-            want_y,
-            "{label}y differs from the Go reference"
-        );
+    let (mx, my) = affine_coords(&m);
+    let (nx, ny) = affine_coords(&n);
+    let fe = |f| hex::encode(bytes48::fe_to_bytes(f));
+    assert_eq!(
+        fe(&mx),
+        "a570d2b54840700e2cad33874f03d18dd2a7427030ac04528bb11edd1b6cda874d6f96a384417c7fecf97f676e1fe335"
+    );
+    assert_eq!(
+        fe(&my),
+        "62cb2ad6abdc57f8dea37d4871e3bc42c4d7b80d00375577902189d253a7c88d27f910a2d1689fa05b7459a41ed9ea57"
+    );
+    assert_eq!(
+        fe(&nx),
+        "92b978277e9d6e9aee25f875c924ae3c0182e907a1c6c85de5ee68ed533adbf8ce46b4e6368436332f8f287f642c8df8"
+    );
+    assert_eq!(
+        fe(&ny),
+        "ea7c19cbba01627225abea932cbe5ee8e57ddefbd18d00bae34d3bbf48d398c390436d2228eb6a5891b446eb651a27ef"
+    );
+
+    // The vectors assume the default 600000 KDF iterations (as in Go).
+    if std::env::var("QVOLE_KDF_ITERATIONS").is_ok() {
+        return;
     }
+    let code = "7311-golden-vector-test";
+    let pw = password_to_scalar(code);
+    assert_eq!(
+        hex::encode(bytes48::scalar_to_bytes(&pw)),
+        "c3f600ad4346bb465a36b01a6e0defecf31aad2317038e95a062ff79875e9181e932145829169d444f6e414b65733f39"
+    );
+
+    let seq =
+        |start: u8| -> [u8; WIDE_LEN] { std::array::from_fn(|i| start.wrapping_add(i as u8)) };
+    let a = new_state_with_scalars(code, &seq(0x01), &seq(0x41)).unwrap();
+    let b = new_state_with_scalars(code, &seq(0x81), &seq(0xc1)).unwrap();
+    assert_eq!(
+        hex::encode(a.blinded_bytes_m()),
+        "04d15862ef24692b51a80b9c5acb5ecec00fa07537d0018b206e5781731583143a75477fae07addef374dc43cb9e77af53f95fb1de973181be9441e6ff821946af2f0ba42b229e8553d43e781fb0808313dfe80cf1587e60c6a35ae87181a4f253"
+    );
+    assert_eq!(
+        hex::encode(a.blinded_bytes_n()),
+        "0424a7ad8ab18df4366d744a5ff2b6c90a6f43b8010e62457f97ad1a4b71d58f42cd20104e5ebc4ba27adc852147854d00147b5cdda17f85e930c25eb77b5945b2d9fe353080c260798b98fba615797e6bef4f2c6ad369035ea34ee641644e5999"
+    );
+    assert_eq!(
+        hex::encode(b.blinded_bytes_m()),
+        "043b2945506410ecef2de3bfac9f62060fcdfc539beb2a76b166fefd911c558ba0412a34c0b49137423eaddf432a108f7202040031f5c0212fb79553f58f0e2e1bf45a407f7e74470d661fdd3e7499e75932a9506ca162c0e08947ad643c4c6f38"
+    );
+    assert_eq!(
+        hex::encode(b.blinded_bytes_n()),
+        "0456fbf67448e97dd7f1d4887f6f37bdbc74d5921b615a75866068a02dbf7043959b9ca11f2301f9b31b23d8ce78c51e4958248d3416c667dace5f2228a301de22756bef383b7c93f6844402a29d4a60ae2eeb7af6ee5138782290d58a273c7ece"
+    );
+    let sa = a.compute_shared(&b.blinded_bytes_m(), true).unwrap();
+    let sb = b.compute_shared(&a.blinded_bytes_n(), false).unwrap();
+    assert_eq!(
+        hex::encode(sa),
+        "576582112a530ff9aae390da990039b0450d330b03dc3d20de7261c485b48e1f9f7f14625933c16931ac8a8ad2f96635"
+    );
+    assert_eq!(sa, sb, "shared secrets differ between roles");
+}
+
+/// The explicit square-root exponent must be exactly `(p + 1) / 4`.
+#[test]
+fn test_sqrt_exponent_matches_modulus() {
+    use p384::elliptic_curve::bigint::U384 as U;
+    let expected = MOD_P.wrapping_add(&U::ONE).shr_vartime(2);
+    assert_eq!(crate::spake2::sqrt_exp(), expected);
 }

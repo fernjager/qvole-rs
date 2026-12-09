@@ -39,16 +39,16 @@ fn generate_self_signed_cert_success() {
 #[test]
 fn generate_self_signed_cert_key_type() {
     let cert = generate_self_signed_cert("test").unwrap();
-    // The private key must be a valid ECDSA P-256 PKCS#8 key. ring's
-    // `EcdsaKeyPair::from_pkcs8` only accepts P-256 keys for this
+    // The private key must be a valid ECDSA P-384 PKCS#8 key. ring's
+    // `EcdsaKeyPair::from_pkcs8` only accepts P-384 keys for this
     // algorithm, so a successful parse proves both the algorithm and the
     // curve.
     let key = ring::signature::EcdsaKeyPair::from_pkcs8(
-        &ring::signature::ECDSA_P256_SHA256_ASN1_SIGNING,
+        &ring::signature::ECDSA_P384_SHA384_ASN1_SIGNING,
         &cert.key,
         &ring::rand::SystemRandom::new(),
     )
-    .expect("expected an ECDSA P-256 PKCS#8 private key");
+    .expect("expected an ECDSA P-384 PKCS#8 private key");
     // And the certificate public key must use the id-ecPublicKey OID.
     let parsed = parse(&cert.der);
     assert_eq!(

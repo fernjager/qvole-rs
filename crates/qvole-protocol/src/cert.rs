@@ -1,6 +1,6 @@
 //! Self-signed certificate generation (Go `internal/util/cert.go`).
 //!
-//! Every peer generates a fresh ECDSA P-256 self-signed certificate per
+//! Every peer generates a fresh ECDSA P-384 self-signed certificate per
 //! connection. Peers authenticate each other by pinning the SHA-256
 //! fingerprint of the certificate exchanged during the SPAKE2 phase, not by
 //! any trust anchor (Go uses `InsecureSkipVerify` plus
@@ -26,7 +26,7 @@ const VALIDITY: Duration = Duration::days(365);
 pub struct SelfSignedCert {
     /// DER-encoded certificate (the only certificate in the chain).
     pub der: Vec<u8>,
-    /// PKCS#8 DER-encoded ECDSA P-256 private key.
+    /// PKCS#8 DER-encoded ECDSA P-384 private key.
     pub key: Vec<u8>,
     /// SHA-256 fingerprint of [`SelfSignedCert::der`].
     pub fingerprint: [u8; 32],
@@ -46,11 +46,12 @@ pub enum CertError {
 
 /// Port of `util.GenerateSelfSignedCert`.
 ///
-/// Creates a self-signed ECDSA P-256 certificate valid for 1 year with
+/// Creates a self-signed ECDSA P-384 certificate valid for 1 year with
 /// `digitalSignature` key usage and `serverAuth` + `clientAuth` extended key
 /// usages, subject `O=qvole, CN=commonName`.
 pub fn generate_self_signed_cert(common_name: &str) -> Result<SelfSignedCert, CertError> {
-    let key = KeyPair::generate().map_err(|e| CertError::GenerateKey(e.to_string()))?;
+    let key = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P384_SHA384)
+        .map_err(|e| CertError::GenerateKey(e.to_string()))?;
 
     // Go picks a random 128-bit serial number; keep it positive by clearing
     // the top bit (x509 requires positive serials).

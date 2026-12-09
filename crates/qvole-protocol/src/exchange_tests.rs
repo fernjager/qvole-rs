@@ -129,8 +129,8 @@ fn process_spake_msg_success() {
     let hex_body = hex::to_hex_lower(&payload);
 
     let proc = process_spake_msg(&hex_body, &my_state, &my_m, &my_n, &TEST_FINGERPRINT).unwrap();
-    assert_eq!(proc.effective_my_point.len(), 65);
-    assert_eq!(proc.effective_peer_point.len(), 65);
+    assert_eq!(proc.effective_my_point.len(), POINT_LEN);
+    assert_eq!(proc.effective_peer_point.len(), POINT_LEN);
     assert_eq!(proc.peer_fingerprint.len(), 32);
     assert_eq!(proc.confirm_key.len(), 32);
     assert_eq!(proc.enc_key.len(), 32);

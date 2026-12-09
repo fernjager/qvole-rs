@@ -1,7 +1,8 @@
 //! QUIC transport configuration (Go `internal/engine/transport.go`).
 //!
-//! TLS 1.3 with pinned SHA-256 certificate fingerprints (no trust anchor),
-//! fixed ALPN `qvole-v0.2`, and a transport profile tuned for bulk transfer.
+//! TLS 1.3 with the hybrid post-quantum `X25519MLKEM768` key exchange only,
+//! pinned SHA-256 certificate fingerprints (no trust anchor),
+//! fixed ALPN `qvole-v0.3`, and a transport profile tuned for bulk transfer.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -9,7 +10,7 @@ use std::time::Duration;
 use quinn::crypto::rustls::{QuicClientConfig, QuicServerConfig};
 use quinn::{ClientConfig, Connection, IdleTimeout, ServerConfig, TransportConfig, VarInt};
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
-use rustls::crypto::ring::default_provider;
+use rustls::crypto::{CryptoProvider, aws_lc_rs};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, ServerName, UnixTime};
 use rustls::server::danger::{ClientCertVerified, ClientCertVerifier};
 use rustls::{DigitallySignedStruct, DistinguishedName, Error as TlsError, SignatureScheme};
@@ -20,11 +21,12 @@ use webpki::EndEntityCert;
 use crate::cert::{SelfSignedCert, constant_time_eq};
 use crate::exchange::PeerConfig;
 
-/// Protocol 0.2 binds both peers' certificate fingerprints into the SPAKE2
-/// session key and confirm HMAC; 0.1 peers are intentionally incompatible.
-pub const PROTOCOL_VERSION: &str = "0.2";
+/// Protocol 0.3 moves SPAKE2 and the TLS certificates to P-384 and requires
+/// the hybrid post-quantum TLS key exchange; 0.2 peers are intentionally
+/// incompatible (as 0.1 was with 0.2's fingerprint binding).
+pub const PROTOCOL_VERSION: &str = "0.3";
 /// ALPN identifier (Go: `"qvole-v" + ProtocolVersion`).
-pub const ALPN: &[u8] = b"qvole-v0.2";
+pub const ALPN: &[u8] = b"qvole-v0.3";
 pub const DEFAULT_KEEP_ALIVE_PERIOD: Duration = Duration::from_secs(5);
 pub const DEFAULT_MAX_IDLE_TIMEOUT: Duration = Duration::from_secs(120);
 pub const DEFAULT_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(30);
@@ -173,7 +175,7 @@ impl ServerCertVerifier for PinnedServerVerifier {
     }
 
     fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
-        vec![SignatureScheme::ECDSA_NISTP256_SHA256]
+        vec![SignatureScheme::ECDSA_NISTP384_SHA384]
     }
 }
 
@@ -236,8 +238,23 @@ impl ClientCertVerifier for PinnedClientVerifier {
     }
 
     fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
-        vec![SignatureScheme::ECDSA_NISTP256_SHA256]
+        vec![SignatureScheme::ECDSA_NISTP384_SHA384]
     }
+}
+
+/// rustls provider for qvole connections (Go `CurvePreferences`).
+///
+/// Key exchange is restricted to the hybrid post-quantum `X25519MLKEM768`
+/// group (X25519 + ML-KEM-768) so recorded traffic stays confidential against
+/// a future quantum adversary, or a classical break of X25519. qvole only
+/// talks to qvole, so there is no classical fallback: a peer that cannot do
+/// `X25519MLKEM768` fails the handshake rather than silently downgrading.
+/// Must match qvole-go. The `ring` provider has no ML-KEM, hence aws-lc-rs.
+pub fn crypto_provider() -> Arc<CryptoProvider> {
+    Arc::new(CryptoProvider {
+        kx_groups: vec![aws_lc_rs::kx_group::X25519MLKEM768],
+        ..aws_lc_rs::default_provider()
+    })
 }
 
 /// Go `VerifyPeerCertificate` core: SHA-256 of the first DER certificate must
@@ -252,20 +269,20 @@ fn check_fingerprint(fingerprint: [u8; 32], end_entity: &[u8]) -> Result<(), Tls
     Ok(())
 }
 
-/// Verifies an ECDSA P-256 SHA-256 signature made by the pinned certificate
-/// (the only key type qvole generates; Go peers sign `ECDSA_SHA256`).
+/// Verifies an ECDSA P-384 SHA-384 signature made by the pinned certificate
+/// (the only key type qvole generates; Go peers sign `ECDSAWithP384AndSHA384`).
 fn verify_pinned_signature(
     message: &[u8],
     cert: &CertificateDer<'_>,
     dss: &DigitallySignedStruct,
 ) -> Result<HandshakeSignatureValid, TlsError> {
-    if dss.scheme != SignatureScheme::ECDSA_NISTP256_SHA256 {
+    if dss.scheme != SignatureScheme::ECDSA_NISTP384_SHA384 {
         return Err(TlsError::General("unsupported signature scheme".into()));
     }
     let end_entity = EndEntityCert::try_from(cert)
         .map_err(|_| TlsError::General("invalid peer certificate encoding".into()))?;
     end_entity
-        .verify_signature(webpki::ring::ECDSA_P256_SHA256, message, dss.signature())
+        .verify_signature(webpki::ring::ECDSA_P384_SHA384, message, dss.signature())
         .map_err(|e| TlsError::General(format!("peer certificate signature invalid: {e}")))?;
     Ok(HandshakeSignatureValid::assertion())
 }
@@ -279,7 +296,7 @@ pub fn client_tls_config(
     let fp: [u8; 32] = peer_fingerprint
         .try_into()
         .map_err(|_| TlsError::General("bad peer fingerprint length".into()))?;
-    let mut config = rustls::ClientConfig::builder_with_provider(Arc::new(default_provider()))
+    let mut config = rustls::ClientConfig::builder_with_provider(crypto_provider())
         .with_protocol_versions(&[&rustls::version::TLS13])?
         .dangerous()
         .with_custom_certificate_verifier(Arc::new(PinnedServerVerifier::new(fp)))
@@ -305,7 +322,7 @@ pub fn server_tls_config(
     let fp: [u8; 32] = peer_fingerprint
         .try_into()
         .map_err(|_| TlsError::General("bad peer fingerprint length".into()))?;
-    let mut config = rustls::ServerConfig::builder_with_provider(Arc::new(default_provider()))
+    let mut config = rustls::ServerConfig::builder_with_provider(crypto_provider())
         .with_protocol_versions(&[&rustls::version::TLS13])?
         .with_client_cert_verifier(Arc::new(PinnedClientVerifier::new(fp)))
         .with_single_cert(

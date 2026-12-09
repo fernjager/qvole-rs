@@ -2,7 +2,7 @@
 //! and the exchange-facing parts of `connect.go`).
 //!
 //! Wire protocol: the SPAKE2 datagram is a hex-encoded
-//! `myPointM (65) || myPointN (65) || fingerprint (32)` payload sent as
+//! `myPointM (97) || myPointN (97) || fingerprint (32)` payload sent as
 //! `MSG <room> spake2 <hex>\n`; confirmation is
 //! `nonce (16) || confirm HMAC (32) || encAddr (80) || rand pad (32)` sent as
 //! `MSG <room> confirm <hex>\n`. The role is chosen by comparing M-points as
@@ -22,9 +22,10 @@ use qvole_spake2 as spake2;
 use crate::hex;
 use crate::logger::{LOG_RELAY, LOG_SPAKE2, bold};
 
-pub const POINT_LEN: usize = 65;
+/// Uncompressed P-384 point (protocol 0.3).
+pub const POINT_LEN: usize = qvole_spake2::spake2::POINT_LEN;
 pub const FINGERPRINT_SIZE: usize = 32;
-pub const SPAKE2_PAYLOAD_LEN: usize = POINT_LEN * 2 + FINGERPRINT_SIZE; // 162
+pub const SPAKE2_PAYLOAD_LEN: usize = POINT_LEN * 2 + FINGERPRINT_SIZE; // 226
 /// Bounds online password guessing (Go `maxCandidates`). Every distinct
 /// SPAKE2 point answered with a confirm gives its sender one
 /// offline-checkable guess at the code, so candidates are never evicted:

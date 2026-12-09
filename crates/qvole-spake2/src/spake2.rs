@@ -3,15 +3,17 @@
 //! Port of `spake2/spake2.go` from the Go reference
 //! (commit `8f8ee569bbfc8ab4575ebd7094cf02fe492412e0`).
 //!
-//! Go uses `crypto/elliptic` (big.Int, not fully constant-time scalar
-//! multiplication); this port uses `p256` with the `arithmetic` feature,
-//! which is designed for constant-time secret-dependent operations (an
-//! improvement over Go's variable-time big.Int path).
+//! Protocol 0.3: SPAKE2 over NIST P-384 (moved from P-256 after the December
+//! 2026 warnings about 256-bit elliptic curves).
 //!
-//! `p256`'s `FieldElement::sqrt` computes `beta^((p+1)/4) mod p` via the
-//! addition chain `(((2^32-1)*2^32+1)*2^96+1)*2^94` - verified to be exactly
-//! the same root (same sign) as Go's `big.Int.Exp(rhs, (p+1)/4, p)`, which
-//! `ComputeWeierstrassY` relies on for byte parity.
+//! Go uses `crypto/elliptic` (big.Int, not fully constant-time scalar
+//! multiplication); this port uses `p384` with the `arithmetic` feature,
+//! which is designed for constant-time secret-dependent operations.
+//!
+//! Hash-to-curve takes the square root as `rhs^((p+1)/4) mod p` explicitly
+//! (public data, vartime is fine), exactly like Go's
+//! `big.Int.Exp(rhs, (p+1)/4, p)`, so both implementations pick the same root
+//! and derive byte-identical generators.
 
 use std::sync::OnceLock;
 
@@ -21,10 +23,11 @@ use aes_gcm::{
 };
 use hkdf::Hkdf;
 use hmac::{Hmac, KeyInit, Mac};
-use p256::{
-    AffinePoint, NistP256, ProjectivePoint, Scalar, Sec1Point, U256,
+use p384::{
+    AffinePoint, NistP384, ProjectivePoint, Scalar, Sec1Point, U384,
     elliptic_curve::{
         FieldBytes,
+        bigint::{NonZero, U512},
         ff::{Field, PrimeField},
         group::Group,
         hazmat::FieldArithmetic,
@@ -32,69 +35,99 @@ use p256::{
     },
 };
 
-/// 32-byte big-endian representation shared by P-256 field elements and
+/// Byte length of a P-384 field element or scalar.
+pub const SCALAR_LEN: usize = 48;
+/// Byte length of an uncompressed SEC1 P-384 point.
+pub const POINT_LEN: usize = 1 + 2 * SCALAR_LEN;
+/// Random or KDF bytes reduced modulo `N`: 16 bytes beyond [`SCALAR_LEN`]
+/// keep the modular bias below 2^-128 (Go: `wideLen`).
+pub const WIDE_LEN: usize = 64;
+
+/// 48-byte big-endian representation shared by P-384 field elements and
 /// scalars. `hybrid_array::Array` (via the `elliptic_curve` alias) is the
 /// byte container used by the RustCrypto 0.14 generation.
-type Bytes32 = FieldBytes<NistP256>;
+type Bytes48 = FieldBytes<NistP384>;
 
-/// P-256 base field element. The concrete type lives in a private module in
-/// `p256` 0.14, so name it through the public `FieldArithmetic` trait.
-pub(crate) type FieldElement = <NistP256 as FieldArithmetic>::FieldElement;
+/// P-384 base field element. The concrete type lives in a private module in
+/// `p384` 0.14, so name it through the public `FieldArithmetic` trait.
+pub(crate) type FieldElement = <NistP384 as FieldArithmetic>::FieldElement;
 
-/// Centralized byte conversions for P-256 field and scalar types.
-pub(crate) mod bytes32 {
+/// Centralized byte conversions for P-384 field and scalar types.
+pub(crate) mod bytes48 {
     use super::*;
 
-    /// Field element from a 32-byte big-endian value (panics if >= p).
+    /// Field element from a 48-byte big-endian value (panics if >= p).
     pub(crate) fn to_fe(b: &[u8]) -> FieldElement {
-        FieldElement::from_repr_vartime(Bytes32::try_from(b).expect("32-byte value"))
+        FieldElement::from_repr_vartime(Bytes48::try_from(b).expect("48-byte value"))
             .expect("field element in range")
     }
 
-    /// Scalar from a 32-byte big-endian value (panics if >= N).
+    /// Scalar from a 48-byte big-endian value (panics if >= N).
     pub(crate) fn to_scalar(b: &[u8]) -> Scalar {
-        Scalar::from_repr_vartime(Bytes32::try_from(b).expect("32-byte value"))
+        Scalar::from_repr_vartime(Bytes48::try_from(b).expect("48-byte value"))
             .expect("scalar in range")
     }
 
-    /// 32-byte big-endian bytes of a field element.
-    pub(crate) fn fe_to_bytes(f: &FieldElement) -> [u8; 32] {
+    /// 48-byte big-endian bytes of a field element.
+    pub(crate) fn fe_to_bytes(f: &FieldElement) -> [u8; SCALAR_LEN] {
         f.to_repr().into()
+    }
+
+    /// 48-byte big-endian bytes of a scalar.
+    #[cfg(any(test, feature = "test-util"))]
+    pub(crate) fn scalar_to_bytes(s: &Scalar) -> [u8; SCALAR_LEN] {
+        s.to_repr().into()
     }
 }
 use primeorder::PrimeCurveParams;
 use rand::TryRng;
-use sha2::{Digest, Sha256};
+use sha2::{Digest, Sha256, Sha384, Sha512};
 use zeroize::Zeroize;
 
 use crate::Error;
 
-/// P-256 prime `p` (Go: `curve.Params().P`).
-pub(crate) const MOD_P: U256 =
-    U256::from_be_hex("ffffffff00000001000000000000000000000000ffffffffffffffffffffffff");
+/// P-384 prime `p` (Go: `curve.Params().P`).
+pub(crate) const MOD_P: U384 = U384::from_be_hex(
+    "fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffeffffffff0000000000000000ffffffff",
+);
 
-/// P-256 group order `N` (Go: `curve.Params().N`).
-pub(crate) const ORDER_N: U256 =
-    U256::from_be_hex("ffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc632551");
+/// P-384 group order `N` (Go: `curve.Params().N`).
+pub(crate) const ORDER_N: U384 = U384::from_be_hex(
+    "ffffffffffffffffffffffffffffffffffffffffffffffffc7634d81f4372ddf581a0db248b0a77aecec196accc52973",
+);
 
-/// P-256 Weierstrass `B` coefficient, taken from `p256`'s own curve params
+/// `(p + 1) / 4`: the square-root exponent for `p ≡ 3 (mod 4)`, matching
+/// Go's `ComputeWeierstrassY`.
+const SQRT_EXP: U384 = U384::from_be_hex(
+    "3fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffbfffffffc00000000000000040000000",
+);
+
+/// P-384 Weierstrass `B` coefficient, taken from `p384`'s own curve params
 /// (so it cannot drift from the crate's validated constant).
-const COEFF_B: FieldElement = <NistP256 as PrimeCurveParams>::EQUATION_B;
+const COEFF_B: FieldElement = <NistP384 as PrimeCurveParams>::EQUATION_B;
+
+/// Test access to [`SQRT_EXP`].
+#[cfg(test)]
+pub(crate) fn sqrt_exp() -> U384 {
+    SQRT_EXP
+}
 
 /// Hash-to-curve seed for the client-side generator `M`.
-const M_SEED: &[u8] = b"qvole-spake2-M-v1";
+const M_SEED: &[u8] = b"qvole-spake2-M-v2";
 /// Hash-to-curve seed for the server-side generator `N`.
-const N_SEED: &[u8] = b"qvole-spake2-N-v1";
+const N_SEED: &[u8] = b"qvole-spake2-N-v2";
 
-/// Default PBKDF2-SHA256 iterations (Go: `kdfIterations`).
+/// Default PBKDF2-SHA512 iterations (Go: `kdfIterations`).
 const DEFAULT_KDF_ITERATIONS: u32 = 600_000;
 /// Minimum accepted iterations (Go: `minKdfIterations`).
 const MIN_KDF_ITERATIONS: u32 = 100_000;
 
 /// HKDF info string for session key derivation.
 const SESSION_INFO: &[u8] = b"qvole-spake2-session";
-/// Domain separation prefix for the password-to-scalar KDF.
+/// Domain separation prefix for the password-to-scalar KDF input.
 const PW_PREFIX: &[u8] = b"qvole-spake2-pw:";
+/// Salt for the password-to-scalar KDF (protocol 0.3).
+const PW_SALT: &[u8] = b"qvole-spake2-p384-pw:";
 /// Domain separation suffix for the confirm HMAC.
 const CONFIRM_INFO: &[u8] = b"qvole-spake2-confirm";
 /// Domain separation label binding both certificate fingerprints into HKDF.
@@ -122,15 +155,15 @@ fn kdf_iterations() -> u32 {
     })
 }
 
-/// Maps a byte seed to a point on P-256 using hash-and-increment.
+/// Maps a byte seed to a point on P-384 using hash-and-increment.
 ///
-/// Port of `HashToCurve`: `SHA256(SHA256(seed) || BE64(counter))` candidate,
+/// Port of `HashToCurve`: `SHA384(SHA384(seed) || BE64(counter))` candidate,
 /// `x = candidate mod p`, retry on `x == 0` or no square root.
 pub fn hash_to_curve(seed: &[u8]) -> AffinePoint {
-    let h = Sha256::digest(seed);
+    let h = Sha384::digest(seed);
     let mut counter: u64 = 0;
     loop {
-        let mut hasher = Sha256::new();
+        let mut hasher = Sha384::new();
         hasher.update(h);
         hasher.update(counter.to_be_bytes());
         let candidate = hasher.finalize();
@@ -148,11 +181,12 @@ pub fn hash_to_curve(seed: &[u8]) -> AffinePoint {
     }
 }
 
-/// Computes the y-coordinate for P-256 given x, using
+/// Computes the y-coordinate for P-384 given x, using
 /// `y = sqrt(x^3 - 3x + B)`. Returns `None` if the point is not on the curve.
 ///
-/// Port of `ComputeWeierstrassY`. The square root is `rhs^((p+1)/4) mod p`
-/// (same exponent, same root, as Go).
+/// Port of `ComputeWeierstrassY`. The square root is `rhs^((p+1)/4) mod p`,
+/// computed explicitly (same exponent, same root, as Go). Only used on public
+/// data (generator derivation), so the vartime exponentiation is fine.
 pub fn compute_weierstrass_y(x: &FieldElement) -> Option<FieldElement> {
     let x3 = x * x * x;
     let three_x = FieldElement::from(3u64) * x;
@@ -162,25 +196,26 @@ pub fn compute_weierstrass_y(x: &FieldElement) -> Option<FieldElement> {
         return Some(FieldElement::ZERO);
     }
 
-    // `sqrt` returns Some iff y^2 == rhs (verified inside), matching Go's
-    // explicit `y2.Cmp(rhs) == 0` check.
-    rhs.sqrt().into()
+    let y = rhs.pow_vartime(&SQRT_EXP);
+    // Go: explicit `y2.Cmp(rhs) == 0` check.
+    if y.square() == rhs { Some(y) } else { None }
 }
 
-/// The M generator: `HashToCurve("qvole-spake2-M-v1")` (Go package `init`).
+/// The M generator: `HashToCurve("qvole-spake2-M-v2")` (Go package `init`).
 fn m_generator() -> &'static AffinePoint {
     static M: OnceLock<AffinePoint> = OnceLock::new();
     M.get_or_init(|| hash_to_curve(M_SEED))
 }
 
-/// The N generator: `HashToCurve("qvole-spake2-N-v1")` (Go package `init`).
+/// The N generator: `HashToCurve("qvole-spake2-N-v2")` (Go package `init`).
 fn n_generator() -> &'static AffinePoint {
     static N: OnceLock<AffinePoint> = OnceLock::new();
     N.get_or_init(|| hash_to_curve(N_SEED))
 }
 
-/// Maps a password to a scalar in [1, N-1] via PBKDF2-HMAC-SHA256 with domain
-/// separation and tunable iterations. Never returns zero. If the initial
+/// Maps a password to a scalar in [1, N-1] via PBKDF2-HMAC-SHA512 (one 64-byte
+/// block, reduced mod N with negligible bias) with domain separation and
+/// tunable iterations. Never returns zero. If the initial
 /// derivation maps to zero, it retries with a counter appended to the input
 /// (deterministic, both peers iterate identically).
 ///
@@ -188,7 +223,7 @@ fn n_generator() -> &'static AffinePoint {
 pub fn password_to_scalar(password: &str) -> Scalar {
     let mut pw_bytes = PW_PREFIX.to_vec();
     pw_bytes.extend_from_slice(password.as_bytes());
-    let salt = PW_PREFIX;
+    let salt = PW_SALT;
     let mut counter: u64 = 0;
     loop {
         let mut input = if counter == 0 {
@@ -198,10 +233,10 @@ pub fn password_to_scalar(password: &str) -> Scalar {
             v.extend_from_slice(&counter.to_be_bytes());
             v
         };
-        let mut h = [0u8; 32];
-        pbkdf2::pbkdf2_hmac::<Sha256>(&input, salt, kdf_iterations(), &mut h);
+        let mut h = [0u8; WIDE_LEN];
+        pbkdf2::pbkdf2_hmac::<Sha512>(&input, salt, kdf_iterations(), &mut h);
         input.zeroize();
-        let s = reduce_mod_n(&h);
+        let s = reduce_wide_mod_n(&h);
         h.zeroize();
         if !s.is_zero_vartime() {
             pw_bytes.zeroize();
@@ -213,8 +248,8 @@ pub fn password_to_scalar(password: &str) -> Scalar {
 
 /// `g * scalar` for an affine generator point. Port of `generatorScalar`.
 ///
-/// Go serializes the scalar to fixed-length 32 bytes first because
-/// `crypto/elliptic`'s scalar multiplication is not constant-time; `p256`
+/// Go serializes the scalar to fixed-length 48 bytes first because
+/// `crypto/elliptic`'s scalar multiplication is not constant-time; `p384`
 /// multiplies constant-time directly from the scalar type, so the round trip
 /// is omitted.
 fn generator_scalar(g: &AffinePoint, scalar: &Scalar) -> AffinePoint {
@@ -244,17 +279,17 @@ pub struct State {
 ///
 /// Port of `NewState`.
 pub fn new_state(password: &str) -> Result<State, Error> {
-    let mut priv_m = [0u8; 32];
+    let mut priv_m = [0u8; WIDE_LEN];
     rand::rngs::SysRng
         .try_fill_bytes(&mut priv_m)
         .expect("operating system RNG failed");
-    let mut priv_n = [0u8; 32];
+    let mut priv_n = [0u8; WIDE_LEN];
     rand::rngs::SysRng
         .try_fill_bytes(&mut priv_n)
         .expect("operating system RNG failed");
 
-    let scalar_m = reduce_mod_n(&priv_m);
-    let scalar_n = reduce_mod_n(&priv_n);
+    let scalar_m = reduce_wide_mod_n(&priv_m);
+    let scalar_n = reduce_wide_mod_n(&priv_n);
 
     let state = state_from_scalars(password, &scalar_m, &scalar_n);
     priv_m.zeroize();
@@ -285,37 +320,23 @@ fn state_from_scalars(password: &str, scalar_m: &Scalar, scalar_n: &Scalar) -> S
 }
 
 /// State constructor with fixed (raw, un-reduced) ephemeral scalars, for
-/// golden-vector tests. Not part of the production API (Go has no equivalent;
-/// the Go vector generator reads the ephemeral scalars back out of the state
-/// instead).
+/// golden-vector tests. Not part of the production API (Go:
+/// `newStateFromScalars`, after the same wide reduction).
 #[cfg(any(test, feature = "test-util"))]
 pub fn new_state_with_scalars(
     password: &str,
-    r_m: &[u8; 32],
-    r_n: &[u8; 32],
+    r_m: &[u8; WIDE_LEN],
+    r_n: &[u8; WIDE_LEN],
 ) -> Result<State, Error> {
-    let scalar_m = reduce_mod_n(r_m);
-    let scalar_n = reduce_mod_n(r_n);
+    let scalar_m = reduce_wide_mod_n(r_m);
+    let scalar_n = reduce_wide_mod_n(r_n);
     Ok(state_from_scalars(password, &scalar_m, &scalar_n))
 }
 
-/// P-256 base point `G` (Go: `curve.ScalarBaseMult` over the standard
-/// generator). Uncompressed SEC1 encoding of the standard P-256 base point.
+/// P-384 base point `G` (Go: `curve.ScalarBaseMult` over the standard
+/// generator).
 fn base_generator() -> &'static AffinePoint {
-    static G: OnceLock<AffinePoint> = OnceLock::new();
-    G.get_or_init(|| {
-        let bytes: [u8; 65] = [
-            0x04, 0x6b, 0x17, 0xd1, 0xf2, 0xe1, 0x2c, 0x42, 0x47, 0xf8, 0xbc, 0xe6, 0xe5, 0x63,
-            0xa4, 0x40, 0xf2, 0x77, 0x03, 0x7d, 0x81, 0x2d, 0xeb, 0x33, 0xa0, 0xf4, 0xa1, 0x39,
-            0x45, 0xd8, 0x98, 0xc2, 0x96, 0x4f, 0xe3, 0x42, 0xe2, 0xfe, 0x1a, 0x7f, 0x9b, 0x8e,
-            0xe7, 0xeb, 0x4a, 0x7c, 0x0f, 0x9e, 0x16, 0x2b, 0xce, 0x33, 0x57, 0x6b, 0x31, 0x5e,
-            0xce, 0xcb, 0xb6, 0x40, 0x68, 0x37, 0xbf, 0x51, 0xf5,
-        ];
-        let enc = Sec1Point::from_bytes(bytes).expect("valid base point encoding");
-        AffinePoint::from_sec1_point(&enc)
-            .into_option()
-            .expect("base point is on curve")
-    })
+    &AffinePoint::GENERATOR
 }
 
 /// Adds two affine points. Port of `curve.Add`.
@@ -326,23 +347,23 @@ fn add_affine(a: &AffinePoint, b: &AffinePoint) -> (FieldElement, FieldElement) 
 }
 
 /// Extracts the coordinates of an affine point via its SEC1 encoding
-/// (avoids private fields of `p256::AffinePoint`).
+/// (avoids private fields of `p384::AffinePoint`).
 fn affine_xy(p: &AffinePoint) -> (FieldElement, FieldElement) {
     let enc = p.to_sec1_point(false);
     let bytes = enc.as_bytes();
-    let x = bytes32::to_fe(&bytes[1..33]);
-    let y = bytes32::to_fe(&bytes[33..65]);
+    let x = bytes48::to_fe(&bytes[1..1 + SCALAR_LEN]);
+    let y = bytes48::to_fe(&bytes[1 + SCALAR_LEN..POINT_LEN]);
     (x, y)
 }
 
 impl State {
-    /// Marshalled M-based blinded public point (65-byte uncompressed SEC1).
+    /// Marshalled M-based blinded public point (97-byte uncompressed SEC1).
     /// Port of `BlindedBytesM`.
     pub fn blinded_bytes_m(&self) -> Vec<u8> {
         marshal_point(&self.blinded_m)
     }
 
-    /// Marshalled N-based blinded public point (65-byte uncompressed SEC1).
+    /// Marshalled N-based blinded public point (97-byte uncompressed SEC1).
     /// Port of `BlindedBytesN`.
     pub fn blinded_bytes_n(&self) -> Vec<u8> {
         marshal_point(&self.blinded_n)
@@ -360,7 +381,7 @@ impl State {
 
     /// Completes the SPAKE2 exchange using the correct generator.
     /// `peer_used_m` indicates whether the peer blinded with generator `M`
-    /// (true) or `N` (false). Returns a 32-byte shared secret from the
+    /// (true) or `N` (false). Returns a 48-byte shared secret from the
     /// x-coordinate.
     ///
     /// Port of `ComputeShared`.
@@ -368,7 +389,7 @@ impl State {
         &self,
         peer_blinded_bytes: &[u8],
         peer_used_m: bool,
-    ) -> Result<[u8; 32], Error> {
+    ) -> Result<[u8; SCALAR_LEN], Error> {
         let peer = parse_peer_point(peer_blinded_bytes)?;
 
         let generator = if peer_used_m {
@@ -400,15 +421,15 @@ impl State {
 
         let enc = shared.to_sec1_point(false);
         let bytes = enc.as_bytes();
-        let shared_x = bytes32::to_fe(&bytes[1..33]);
+        let shared_x = bytes48::to_fe(&bytes[1..1 + SCALAR_LEN]);
         if shared_x.is_zero_vartime() {
             return Err(Error::SharedXZero);
         }
-        Ok(bytes32::fe_to_bytes(&shared_x))
+        Ok(bytes48::fe_to_bytes(&shared_x))
     }
 }
 
-/// Parses and validates a peer's 65-byte uncompressed point.
+/// Parses and validates a peer's 97-byte uncompressed point.
 ///
 /// `from_sec1_point` rejects malformed encodings and points not on the
 /// curve (it verifies the curve equation), matching Go's separate
@@ -420,53 +441,48 @@ fn parse_peer_point(bytes: &[u8]) -> Result<AffinePoint, Error> {
         .ok_or(Error::PeerPointOffCurve)
 }
 
-/// 65-byte uncompressed SEC1 marshalling (Go: `elliptic.Marshal`).
+/// 97-byte uncompressed SEC1 marshalling (Go: `elliptic.Marshal`).
 fn marshal_point((x, y): &(FieldElement, FieldElement)) -> Vec<u8> {
-    let mut out = [0u8; 65];
+    let mut out = [0u8; POINT_LEN];
     out[0] = 0x04;
-    out[1..33].copy_from_slice(&bytes32::fe_to_bytes(x));
-    out[33..65].copy_from_slice(&bytes32::fe_to_bytes(y));
+    out[1..1 + SCALAR_LEN].copy_from_slice(&bytes48::fe_to_bytes(x));
+    out[1 + SCALAR_LEN..].copy_from_slice(&bytes48::fe_to_bytes(y));
     out.to_vec()
 }
 
 /// Builds an [`AffinePoint`] from raw field coordinates. The point is
 /// re-validated against the curve equation by `from_sec1_point`.
 pub(crate) fn point_from_xy(x: &FieldElement, y: &FieldElement) -> AffinePoint {
-    let mut bytes = [0u8; 65];
+    let mut bytes = [0u8; POINT_LEN];
     bytes[0] = 0x04;
-    bytes[1..33].copy_from_slice(&bytes32::fe_to_bytes(x));
-    bytes[33..65].copy_from_slice(&bytes32::fe_to_bytes(y));
+    bytes[1..1 + SCALAR_LEN].copy_from_slice(&bytes48::fe_to_bytes(x));
+    bytes[1 + SCALAR_LEN..].copy_from_slice(&bytes48::fe_to_bytes(y));
     let enc = Sec1Point::from_bytes(bytes).expect("valid uncompressed encoding");
     AffinePoint::from_sec1_point(&enc)
         .into_option()
         .expect("point is on curve by construction")
 }
 
-/// Reduces a 32-byte big-endian integer modulo the P-256 prime `p`.
-/// One subtraction suffices because `2^256 < 2p`.
+/// Reduces a 48-byte big-endian integer modulo the P-384 prime `p`.
+/// One subtraction suffices because `2^384 < 2p`. Public data only.
 fn reduce_mod_p(bytes: &[u8]) -> FieldElement {
-    assert_eq!(bytes.len(), 32, "reduce_mod_p requires 32 bytes");
-    // `from_be_slice` panics on overflow; 32 bytes always fits U256.
-    let v = U256::from_be_slice(bytes);
+    assert_eq!(bytes.len(), SCALAR_LEN, "reduce_mod_p requires 48 bytes");
+    let v = U384::from_be_slice(bytes);
     let r = if v >= MOD_P {
         v.wrapping_sub(&MOD_P)
     } else {
         v
     };
-    bytes32::to_fe(&r.to_be_bytes())
+    bytes48::to_fe(&r.to_be_bytes())
 }
 
-/// Reduces a 32-byte big-endian integer modulo the P-256 order `N`.
-/// One subtraction suffices because `2^256 < 2N`.
-fn reduce_mod_n(bytes: &[u8]) -> Scalar {
-    assert_eq!(bytes.len(), 32, "reduce_mod_n requires 32 bytes");
-    let v = U256::from_be_slice(bytes);
-    let r = if v >= ORDER_N {
-        v.wrapping_sub(&ORDER_N)
-    } else {
-        v
-    };
-    bytes32::to_scalar(&r.to_be_bytes())
+/// Reduces a 64-byte big-endian integer modulo the P-384 order `N`
+/// (Go: `new(big.Int).SetBytes(b).Mod(N)`). `Uint::rem` is constant-time in
+/// the dividend, which may be secret (password scalar, ephemeral scalars).
+pub(crate) fn reduce_wide_mod_n(bytes: &[u8; WIDE_LEN]) -> Scalar {
+    let v = U512::from_be_slice(bytes);
+    let r: U384 = v.rem(&NonZero::new(ORDER_N).expect("order is non-zero"));
+    bytes48::to_scalar(&r.to_be_bytes())
 }
 
 /// The lexicographically-ordered concatenation of two public points.
@@ -495,7 +511,7 @@ fn aad_with_generators(my_point: &[u8], peer_point: &[u8]) -> Vec<u8> {
 }
 
 /// Derives a 32-byte confirm HMAC key and a 32-byte AES-256-GCM encryption
-/// key from the SPAKE2 shared secret using HKDF.
+/// key from the (48-byte) SPAKE2 shared secret using HKDF-SHA256.
 ///
 /// Port of `DeriveSessionKey`.
 pub fn derive_session_key(

@@ -29,7 +29,7 @@ pub enum Error {
     /// Peer point encoding is malformed (Go: `invalid peer spake2 point`).
     #[error("invalid peer spake2 point")]
     InvalidPeerPoint,
-    /// Peer point is not on P-256 (Go: `peer spake2 point not on curve`).
+    /// Peer point is not on P-384 (Go: `peer spake2 point not on curve`).
     #[error("peer spake2 point not on curve")]
     PeerPointOffCurve,
     /// Go: `spake2: unblinded point is identity`.

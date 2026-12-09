@@ -9,14 +9,15 @@ description = "SPAKE2 key agreement and shared-code handling (port of qvole spak
 test-util = []
 
 [dependencies]
-# `rand` supplies the stateless `SysRng` used for ephemeral bytes. The p256
+# `rand` supplies the stateless `SysRng` used for ephemeral bytes. The p384
 # 0.14 tree uses the same rand_core 0.10 generation internally, so there is
 # only one rand_core in the tree.
 rand = "0.10"
-p256 = { version = "0.14", features = ["arithmetic"] }
+# Protocol 0.3: SPAKE2 over P-384.
+p384 = { version = "0.14", default-features = false, features = ["arithmetic"] }
 sha2 = "0.11"
-# primeorder is already in the tree via p256; referenced directly for the
-# P-256 `EQUATION_B` curve constant (cross-checked against p256's own value).
+# primeorder is already in the tree via p384; referenced directly for the
+# P-384 `EQUATION_B` curve constant (cross-checked against p384's own value).
 primeorder = "0.14"
 hmac = "0.13"
 hkdf = "0.13"
