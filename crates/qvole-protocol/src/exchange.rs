@@ -493,11 +493,11 @@ pub async fn register_and_exchange(
     cancel: &CancellationToken,
     sock: &UdpSocket,
     room: &str,
-    code: &str,
+    key: &spake2::PasswordKey,
     my_fingerprint: &[u8],
     cfg: &PeerConfig,
 ) -> Result<(String, Vec<u8>, bool, Vec<u8>), ExchangeError> {
-    let state = spake2::new_state(code)?;
+    let state = key.new_state()?;
     let state = StateGuard(state);
     let my_point_m = state.0.blinded_bytes_m();
     let my_point_n = state.0.blinded_bytes_n();

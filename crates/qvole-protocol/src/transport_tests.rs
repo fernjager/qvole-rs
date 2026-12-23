@@ -67,7 +67,7 @@ fn tls_configs_alpn() {
     assert_eq!(
         client.alpn_protocols,
         vec![ALPN.to_vec()],
-        "expected NextProtos [\"qvole-v0.3\"]"
+        "expected NextProtos [\"qvole-v0.4\"]"
     );
 
     let server = server_tls_config(&cert, &fp).expect("server tls config");
@@ -443,6 +443,7 @@ fn tls_handshake(
 
 /// A classical-only (ring: X25519/P-256/P-384) provider, standing in for
 /// qvole-rs <= 0.2.8 or any peer without ML-KEM.
+#[allow(deprecated)] // still the simplest provider without ML-KEM
 fn classical_provider() -> Arc<CryptoProvider> {
     Arc::new(rustls::crypto::ring::default_provider())
 }

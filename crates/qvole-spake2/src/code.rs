@@ -3,9 +3,8 @@
 //! Port of `internal/util/code.go`.
 
 use rand::TryRng;
-use sha2::{Digest, Sha256};
 
-use crate::{Error, words};
+use crate::{Error, PasswordKey, words};
 
 /// Matches auto-generated codes of the form `"1234-word-word-word"`
 /// (Go: `GeneratedCodeRe = ^\d{4}-`; Go `\d` is `[0-9]`).
@@ -53,25 +52,25 @@ pub(crate) fn rand_int(max: usize) -> Result<usize, Error> {
     }
 }
 
-/// Derives a 4-byte room identifier from a code. For auto-generated codes it
-/// uses the numeric prefix; otherwise it returns a truncated SHA-256 hash.
+/// Derives a relay room identifier from a code: the numeric prefix for
+/// auto-generated codes, otherwise 8 hex characters derived from the PBKDF2
+/// output. The latter runs the full KDF; callers that also need the SPAKE2
+/// state should use [`nameplate_for_key`] to run it only once.
 ///
 /// Port of `Nameplate`.
 pub fn nameplate(code: &str) -> String {
     if is_generated_code(code) {
         return code[..4].to_owned();
     }
-    let h = Sha256::digest(format!("qvole-nameplate:{code}").as_bytes());
-    hex_encode(&h[..4])
+    PasswordKey::new(code).room_id()
 }
 
-/// Minimal lowercase hex encoder (avoids a dependency for four bytes).
-fn hex_encode(bytes: &[u8]) -> String {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut out = String::with_capacity(bytes.len() * 2);
-    for b in bytes {
-        out.push(HEX[(b >> 4) as usize] as char);
-        out.push(HEX[(b & 0x0f) as usize] as char);
+/// [`nameplate`] for a code whose key is already derived.
+///
+/// Port of `NameplateForKey`.
+pub fn nameplate_for_key(code: &str, key: &PasswordKey) -> String {
+    if is_generated_code(code) {
+        return code[..4].to_owned();
     }
-    out
+    key.room_id()
 }

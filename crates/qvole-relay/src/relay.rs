@@ -21,9 +21,10 @@ use tokio::net::UdpSocket;
 use tokio_util::sync::CancellationToken;
 
 use crate::room::{
-    DropLogLimiter, MAX_DATAGRAM_LEN, NUM_REG_SHARDS, NUM_SHARDS, PENDING_COOKIE_BYTES,
-    PENDING_REG_TTL_MS, PendingReg, RegAction, RegShard, RoomEntry, UdpClient, evict_stale_rooms,
-    ip_key, is_valid_hex, shard_idx, trim_ascii_space, valid_room_name,
+    DropLogLimiter, InRoomPending, MAX_DATAGRAM_LEN, NUM_REG_SHARDS, NUM_SHARDS,
+    PENDING_COOKIE_BYTES, PENDING_REG_TTL_MS, PendingReg, RegAction, RegShard, RoomEntry,
+    UdpClient, evict_stale_rooms, ip_key, is_valid_hex, shard_idx, trim_ascii_space,
+    valid_room_name,
 };
 
 /// Count admitted clients in `entry` that share `prefix` (IPv4 exact, IPv6
@@ -68,6 +69,8 @@ const DEFAULT_REG_RATE: i64 = 10;
 const DEFAULT_MAX_PENDING_GLOBAL: i64 = 65_536;
 /// Per-room cap on in-room pending registrations.
 const DEFAULT_MAX_PENDING_PER_ROOM: i64 = 256;
+/// Relay-wide cap on in-room pending registrations.
+const DEFAULT_MAX_INROOM_PENDING: i64 = 65_536;
 /// Per-prefix admitted-client cap per room (IPv6 grouped by /64).
 const DEFAULT_MAX_CLIENTS_PER_PREFIX_PER_ROOM: i64 = 4;
 
@@ -94,6 +97,9 @@ pub struct Config {
     pub max_pending_global: i64,
     /// Per-room in-room pending cap (Go `maxPendingPerRoom`).
     pub max_pending_per_room: i64,
+    /// Relay-wide in-room pending cap, separate from `max_pending_global`
+    /// (Go `maxInRoomPending` + `QVOLE_RELAY_MAX_INROOM_PENDING`).
+    pub max_inroom_pending: i64,
     /// Per-prefix admitted-client cap per room
     /// (Go `maxClientsPerPrefixPerRoom`).
     pub max_clients_per_prefix_per_room: i64,
@@ -125,6 +131,7 @@ impl Config {
             max_pending_per_ip: DEFAULT_MAX_PENDING_PER_IP,
             max_pending_global: DEFAULT_MAX_PENDING_GLOBAL,
             max_pending_per_room: DEFAULT_MAX_PENDING_PER_ROOM,
+            max_inroom_pending: DEFAULT_MAX_INROOM_PENDING,
             max_clients_per_prefix_per_room: DEFAULT_MAX_CLIENTS_PER_PREFIX_PER_ROOM,
         }
     }
@@ -168,6 +175,7 @@ impl Config {
                 "QVOLE_RELAY_MAX_PENDING_PER_ROOM",
                 d.max_pending_per_room,
             ),
+            max_inroom_pending: env_int("QVOLE_RELAY_MAX_INROOM_PENDING", d.max_inroom_pending),
             max_clients_per_prefix_per_room: env_int(
                 "QVOLE_RELAY_MAX_CLIENTS_PER_PREFIX_PER_ROOM",
                 d.max_clients_per_prefix_per_room,
@@ -221,6 +229,8 @@ pub struct Relay {
     max_pending_per_ip: AtomicUsize,
     max_pending_global: AtomicUsize,
     max_pending_per_room: AtomicUsize,
+    /// In-room pending budget shared with every room.
+    in_room_pending: Arc<InRoomPending>,
     max_clients_per_prefix_per_room: AtomicUsize,
     /// Bounded outbound-write semaphore; `None` in tests (direct writes,
     /// mirroring Go's nil `writePool`), set by [`Relay::run`] in production.
@@ -249,8 +259,10 @@ impl Relay {
         let max_pending_global = cfg.max_pending_global as usize;
         let max_pending_per_room = cfg.max_pending_per_room as usize;
         let max_clients_per_prefix_per_room = cfg.max_clients_per_prefix_per_room as usize;
+        let in_room_pending = Arc::new(InRoomPending::new(cfg.max_inroom_pending as usize));
         Self {
             cfg,
+            in_room_pending,
             shards: (0..NUM_SHARDS)
                 .map(|_| Mutex::new(HashMap::new()))
                 .collect(),
@@ -759,53 +771,23 @@ impl Relay {
                 g.get(room).cloned()
             };
             match entry_arc {
-                None => {
-                    // The pending registration expired or was evicted.
-                    // Re-issue a fresh challenge instead of dropping.
-                    if self.count_ip_rooms(src_ip) >= self.max_rooms_per_ip() {
-                        self.drop_packet(src, &format!("Room limit per IP reached for {src_str}"));
-                        return;
-                    }
-                    if self.pending_count_for_ip(src_ip) >= self.max_pending_per_ip() {
-                        self.drop_packet(
-                            src,
-                            &format!("Pending limit per IP reached for {src_str}"),
-                        );
-                        return;
-                    }
-                    let cb = random_cookie();
-                    if !self.store_pending_reg(
-                        room,
-                        &src_str,
-                        PendingReg {
-                            cookie: cb,
-                            created_at: Instant::now(),
-                            resolved_addr: src,
-                        },
-                    ) {
-                        self.drop_packet(src, &format!("Pending store full for {src_str}"));
-                        return;
-                    }
-                    self.send_reg_challenge(sock, room, &cb, src).await;
-                    return;
-                }
+                // The pending registration expired or was evicted. Re-issue a
+                // fresh challenge instead of dropping.
+                None => self.handle_initial_reg(sock, room, src).await,
                 Some(arc) => {
                     let action = {
                         let _g = shard.lock().expect("room shard poisoned");
                         let mut entry = arc.lock().expect("room entry poisoned");
                         // Clone the pending match so the entry can be mutated
                         // (stale-client eviction) while the lookup is live.
-                        let matched = entry.pending.get(&src_str).cloned();
+                        let matched = entry.pending_mut(&src_str).cloned();
                         match matched {
-                            None => {
-                                self.drop_packet(
-                                    src,
-                                    &format!(
-                                        "Dropped REG with mismatched cookie from {src_str} in room {room}"
-                                    ),
-                                );
-                                RegAction::None
-                            }
+                            // No challenge is outstanding: this is a client
+                            // refreshing its registration with the cookie it
+                            // was admitted with, or one whose challenge
+                            // expired. A cookie adds nothing here, so handle
+                            // it exactly like a cookieless REG below.
+                            None => RegAction::Initial,
                             Some(pend) if pend.cookie != cookie_bytes.as_slice() => {
                                 self.drop_packet(
                                     src,
@@ -911,20 +893,27 @@ impl Relay {
                             }
                         }
                     };
-                    if action == RegAction::Regd {
-                        self.send_regd(sock, room, src).await;
+                    match action {
+                        RegAction::Regd => self.send_regd(sock, room, src).await,
+                        RegAction::Initial => self.handle_initial_reg(sock, room, src).await,
+                        RegAction::Challenge(_) | RegAction::None => {}
                     }
                 }
             }
             return;
         }
 
-        // No cookie: initial REG.
-        if self.count_ip_rooms(src_ip) >= self.max_rooms_per_ip() {
-            self.drop_packet(src, &format!("Room limit per IP reached for {src_str}"));
-            return;
-        }
+        self.handle_initial_reg(sock, room, src).await;
+    }
 
+    /// Handles a REG that carries no usable cookie: refreshes an
+    /// already-admitted client or issues a cookie challenge. The caller has
+    /// already applied the REG rate limit.
+    ///
+    /// Port of `handleInitialReg`.
+    async fn handle_initial_reg(&self, sock: &UdpSocket, room: &str, src: SocketAddr) {
+        let src_str = src.to_string();
+        let src_ip = ip_key(src);
         let shard = &self.shards[shard_idx(room, NUM_SHARDS)];
         let entry_arc = {
             let g = shard.lock().expect("room shard poisoned");
@@ -934,7 +923,13 @@ impl Relay {
             None => {
                 // Room does not exist. Store a pending registration instead of
                 // creating the room immediately (prevents room-table
-                // exhaustion from spoofed source IPs).
+                // exhaustion from spoofed source IPs). The per-IP room limit
+                // applies only here and at admission, so clients already in a
+                // room can still refresh at the limit.
+                if self.count_ip_rooms(src_ip) >= self.max_rooms_per_ip() {
+                    self.drop_packet(src, &format!("Room limit per IP reached for {src_str}"));
+                    return;
+                }
                 if self.pending_count_for_ip(src_ip) >= self.max_pending_per_ip() {
                     self.drop_packet(src, &format!("Pending limit per IP reached for {src_str}"));
                     return;
@@ -982,7 +977,7 @@ impl Relay {
                         info.resolved_addr = Some(src);
                         self.stat_regs.fetch_add(1, Ordering::Relaxed);
                         RegAction::Regd
-                    } else if let Some(pend) = entry.pending.get_mut(&src_str) {
+                    } else if let Some(pend) = entry.pending_mut(&src_str) {
                         // Existing pending registration; re-issue the same cookie.
                         pend.created_at = Instant::now();
                         pend.resolved_addr = src;
@@ -1024,7 +1019,7 @@ impl Relay {
                 match action {
                     RegAction::Regd => self.send_regd(sock, room, src).await,
                     RegAction::Challenge(c) => self.send_reg_challenge(sock, room, &c, src).await,
-                    RegAction::None => {}
+                    RegAction::Initial | RegAction::None => {}
                 }
             }
         }
@@ -1083,7 +1078,7 @@ impl Relay {
                     );
                     return RegAction::None;
                 }
-                let mut entry = RoomEntry::new();
+                let mut entry = RoomEntry::new(Arc::clone(&self.in_room_pending));
                 entry
                     .udp_clients
                     .insert(src_str.to_string(), UdpClient::new(Some(resolved)));
@@ -1532,7 +1527,9 @@ impl Relay {
     /// Insert a room entry without touching the room counter
     /// (Go tests do `rooms[shardIdx(room, numShards)][room] = entry`).
     pub fn insert_room_for_test(&self, room: &str) -> Arc<Mutex<RoomEntry>> {
-        let entry = Arc::new(Mutex::new(RoomEntry::new()));
+        let entry = Arc::new(Mutex::new(RoomEntry::new(Arc::clone(
+            &self.in_room_pending,
+        ))));
         self.shards[shard_idx(room, NUM_SHARDS)]
             .lock()
             .expect("room shard poisoned")
@@ -1589,7 +1586,7 @@ impl Relay {
         let Some(arc) = self.get_room_for_test(room) else {
             return 0;
         };
-        arc.lock().expect("room entry poisoned").pending.len()
+        arc.lock().expect("room entry poisoned").pending_len()
     }
 
     /// Go tests set `regShard[src].times[src]` to age a REG rate-limit entry.

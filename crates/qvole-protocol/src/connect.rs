@@ -12,6 +12,7 @@ use std::sync::Arc;
 use quinn::{Connection, Endpoint};
 use socket2::{Domain, Protocol, Socket, Type};
 use tokio::net::UdpSocket;
+use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 
 use crate::cert::{self, SelfSignedCert};
@@ -118,7 +119,6 @@ async fn connect_inner(
         code = qvole_spake2::code::generate_code()?;
         eprintln!("QVOLE_CODE={code}");
     }
-    let room = qvole_spake2::code::nameplate(&code);
 
     let my_cert = cert::generate_self_signed_cert(cert::CERT_COMMON_NAME)?;
     let my_fingerprint = my_cert.fingerprint;
@@ -129,6 +129,10 @@ async fn connect_inner(
     let relay_udp_addr: SocketAddr = crate::resolver::resolve_udp_addr(relay_addr)
         .await
         .map_err(ConnectError::ResolveRelay)?;
+
+    // One KDF run yields both the room name and the SPAKE2 password scalar.
+    let key = qvole_spake2::PasswordKey::new(&code);
+    let room = qvole_spake2::code::nameplate_for_key(&code, &key);
 
     // A connected UDP socket for the exchange phase so the kernel filters
     // spoofed packets from non-relay sources on shared networks.
@@ -150,8 +154,9 @@ async fn connect_inner(
         .map_err(|e| ConnectError::DialRelay(e.to_string()))?;
 
     let (peer_addr_str, peer_fingerprint, is_server, confirm_msg) =
-        exchange::register_and_exchange(cancel, &exchange_sock, &room, &code, &my_fingerprint, cfg)
+        exchange::register_and_exchange(cancel, &exchange_sock, &room, &key, &my_fingerprint, cfg)
             .await?;
+    drop(key);
     drop(exchange_sock);
 
     // Re-bind on the same concrete local address for hole punching and QUIC.
@@ -317,41 +322,52 @@ fn make_endpoint(
     })
 }
 
-/// Go `ln.Accept(ctx)`: waits for the first incoming connection, then
-/// completes its handshake within `cfg.handshake_timeout()`.
+/// Go `ln.Accept(ctx)`: returns the first connection whose handshake
+/// completes.
 ///
-/// The Go timeout is `quic.Config.HandshakeIdleTimeout`, which has no quinn
-/// equivalent; it is applied here explicitly.
+/// Handshakes run concurrently, so a connection attempt that fails (wrong
+/// certificate) or stalls does not keep the real peer out. New attempts are
+/// taken until `cfg.handshake_timeout()` has passed, and each handshake gets
+/// that long to finish (Go: `quic.Config.HandshakeIdleTimeout`, which has no
+/// quinn equivalent).
 async fn accept_quic(
     endpoint: &Endpoint,
     cancel: &CancellationToken,
     cfg: &PeerConfig,
 ) -> Result<Connection, ConnectError> {
-    let deadline = tokio::time::Instant::now() + cfg.handshake_timeout();
-    let incoming = loop {
+    let timeout = cfg.handshake_timeout();
+    let deadline = tokio::time::Instant::now() + timeout;
+    let mut handshakes = JoinSet::new();
+    let mut last_err = String::from("handshake timeout");
+    let mut accepting = true;
+    while accepting || !handshakes.is_empty() {
         tokio::select! {
-            _ = tokio::time::sleep_until(deadline) => {
-                return Err(ConnectError::Accept("handshake timeout".into()));
-            }
-            accepted = endpoint.accept() => match accepted {
-                Some(incoming) => break incoming,
-                None => continue, // endpoint closed
+            _ = tokio::time::sleep_until(deadline), if accepting => accepting = false,
+            accepted = endpoint.accept(), if accepting => match accepted {
+                Some(incoming) => {
+                    handshakes.spawn(async move {
+                        match tokio::time::timeout(timeout, incoming).await {
+                            Ok(result) => result.map_err(|e| e.to_string()),
+                            Err(_) => Err("handshake timeout".to_owned()),
+                        }
+                    });
+                }
+                None => return Err(ConnectError::Accept("endpoint closed".into())),
             },
+            Some(joined) = handshakes.join_next() => {
+                match joined.unwrap_or_else(|e| Err(e.to_string())) {
+                    Ok(conn) => return Ok(conn),
+                    Err(e) => {
+                        LOG_HOLE.printf_warn(&format!("Ignored failed QUIC handshake: {e}"));
+                        last_err = e;
+                    }
+                }
+            }
             _ = cancel.cancelled() => return Err(ConnectError::Accept("context canceled".into())),
         }
-    };
-    let conn = tokio::select! {
-        result = tokio::time::timeout(cfg.handshake_timeout(), incoming) => match result {
-            Ok(result) => result,
-            Err(_) => return Err(ConnectError::Accept("handshake timeout".into())),
-        },
-        _ = cancel.cancelled() => return Err(ConnectError::Accept("context canceled".into())),
-    };
-    let conn = conn.map_err(|e| {
-        LOG_HOLE.printf_error(&format!("QUIC accept failed: {e}"));
-        ConnectError::Accept(e.to_string())
-    })?;
-    Ok(conn)
+    }
+    LOG_HOLE.printf_error(&format!("QUIC accept failed: {last_err}"));
+    Err(ConnectError::Accept(last_err))
 }
 
 /// Go `quic.Dial(ctx, ...)`: dials the peer and completes the handshake
@@ -445,3 +461,7 @@ fn start_helper(
         }
     })
 }
+
+#[cfg(test)]
+#[path = "connect_tests.rs"]
+mod tests;

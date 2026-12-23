@@ -6,6 +6,26 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 Versions follow the upstream Go release line.
 
+## [0.4.0] - 2026-12-23
+
+Protocol 0.4 (ALPN `qvole-v0.4`), matching qvole-go. Not compatible with 0.3:
+both peers must upgrade. Relays work with either version; upgrading them is
+recommended.
+
+### Changed
+
+- Derive the relay room of user-chosen codes from the PBKDF2 output of the code,
+  with test vectors shared with qvole-go. Generated codes keep their 4-digit
+  room.
+- Improve QUIC connection setup reliability.
+- Relay: refresh clients that re-register with their original cookie or while
+  their IP is at the room limit, and add a relay-wide cap on pending
+  registrations in existing rooms (`QVOLE_RELAY_MAX_INROOM_PENDING`, default
+  65536), as in qvole-go.
+- Tunnel: resolve `-aF` hostnames only at startup.
+- Update all dependencies to their latest compatible releases.
+- Pin GitHub Actions to commit hashes, and run the golden vectors in CI.
+
 ## [0.3.0] - 2026-12-09
 
 Protocol 0.3 (ALPN `qvole-v0.3`), matching qvole-go. Not compatible with 0.2:

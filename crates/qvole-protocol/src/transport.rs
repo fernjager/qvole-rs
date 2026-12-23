@@ -2,7 +2,7 @@
 //!
 //! TLS 1.3 with the hybrid post-quantum `X25519MLKEM768` key exchange only,
 //! pinned SHA-256 certificate fingerprints (no trust anchor),
-//! fixed ALPN `qvole-v0.3`, and a transport profile tuned for bulk transfer.
+//! fixed ALPN `qvole-v0.4`, and a transport profile tuned for bulk transfer.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -24,9 +24,9 @@ use crate::exchange::PeerConfig;
 /// Protocol 0.3 moves SPAKE2 and the TLS certificates to P-384 and requires
 /// the hybrid post-quantum TLS key exchange; 0.2 peers are intentionally
 /// incompatible (as 0.1 was with 0.2's fingerprint binding).
-pub const PROTOCOL_VERSION: &str = "0.3";
+pub const PROTOCOL_VERSION: &str = "0.4";
 /// ALPN identifier (Go: `"qvole-v" + ProtocolVersion`).
-pub const ALPN: &[u8] = b"qvole-v0.3";
+pub const ALPN: &[u8] = b"qvole-v0.4";
 pub const DEFAULT_KEEP_ALIVE_PERIOD: Duration = Duration::from_secs(5);
 pub const DEFAULT_MAX_IDLE_TIMEOUT: Duration = Duration::from_secs(120);
 pub const DEFAULT_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(30);

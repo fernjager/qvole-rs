@@ -291,7 +291,7 @@ fn drop_log_limiter_global_budget_and_cap() {
 fn add_pending_enforces_room_cap() {
     let now = Instant::now();
     let src = "10.0.0.1:1000".parse::<SocketAddr>().unwrap();
-    let mut e = RoomEntry::new();
+    let mut e = RoomEntry::new(Arc::new(InRoomPending::new(1000)));
     assert!(e.add_pending(
         &src.to_string(),
         PendingReg {
@@ -320,6 +320,7 @@ fn relay_constants() {
     assert_eq!(d.max_msg_rate, 10);
     assert_eq!(d.max_reg_rate, 10);
     assert_eq!(d.max_pending_global, 65_536);
+    assert_eq!(d.max_inroom_pending, 65_536);
     assert_eq!(MAX_DATAGRAM_LEN, 1400);
     assert_eq!(d.reg_ttl, Duration::from_secs(60));
     assert_eq!(d.reg_cleanup_interval, Duration::from_secs(60));
@@ -1211,7 +1212,7 @@ fn pending_counts_stay_accurate() {
     assert_eq!(relay.pending_count_for_ip(ip_key(a)), 1, "a count mismatch");
 
     // In-room pending counters.
-    let mut entry = RoomEntry::new();
+    let mut entry = RoomEntry::new(Arc::new(InRoomPending::new(1000)));
     entry.add_pending(&a.to_string(), mk(now, a), 256);
     entry.add_pending(&a.to_string(), mk(now, a), 256); // replace, no double count
     assert_eq!(entry.pending_count_for_ip(ip_key(a)), 1);
@@ -1855,4 +1856,152 @@ async fn write_relay_direct() {
             .expect("recv")
             .expect("recv ok");
     assert_eq!(&buf[..n], msg);
+}
+
+/// Sends a cookieless REG and returns the cookie from the challenge.
+async fn request_cookie(
+    relay: &Arc<Relay>,
+    relay_sock: &UdpSocket,
+    c: &UdpSocket,
+    addr: SocketAddr,
+    room: &str,
+) -> String {
+    inject(relay, relay_sock, &format!("REG {room}\n"), addr).await;
+    let line = read_line(c, Duration::from_millis(500))
+        .await
+        .expect("REGD challenge");
+    line.strip_prefix(&format!("REGD {room} "))
+        .expect("challenge prefix")
+        .to_string()
+}
+
+fn age_client(relay: &Relay, room: &str, addr: SocketAddr, age: Duration) {
+    let arc = relay.get_room_for_test(room).expect("room");
+    let mut e = arc.lock().unwrap();
+    let info = e.udp_clients.get_mut(&addr.to_string()).expect("client");
+    info.last_seen = Instant::now() - age;
+}
+
+/// Port of `TestReRegWithUsedCookieRefreshes`.
+#[tokio::test]
+async fn re_reg_with_used_cookie_refreshes() {
+    let (relay, relay_sock) = setup().await;
+    let (c, addr) = client().await;
+    let room = unique_room("rereg-cookie");
+    let cookie = request_cookie(&relay, &relay_sock, &c, addr, &room).await;
+    let re_reg = format!("REG {room} {cookie}\n");
+    let ok = format!("REGD {room} OK ");
+    inject(&relay, &relay_sock, &re_reg, addr).await;
+    let line = read_line(&c, Duration::from_millis(500)).await.expect("OK");
+    assert!(line.starts_with(&ok), "admission reply {line:?}");
+
+    age_client(&relay, &room, addr, relay.reg_ttl() / 2);
+    inject(&relay, &relay_sock, &re_reg, addr).await;
+    let line = read_line(&c, Duration::from_millis(500)).await.expect("OK");
+    assert!(line.starts_with(&ok), "refresh reply {line:?}");
+    let arc = relay.get_room_for_test(&room).expect("room");
+    let age = arc.lock().unwrap().udp_clients[&addr.to_string()]
+        .last_seen
+        .elapsed();
+    assert!(
+        age < relay.reg_ttl() / 4,
+        "last_seen not refreshed: {age:?}"
+    );
+
+    // An expired client is challenged again instead.
+    age_client(&relay, &room, addr, relay.reg_ttl() * 2);
+    inject(&relay, &relay_sock, &re_reg, addr).await;
+    let line = read_line(&c, Duration::from_millis(500))
+        .await
+        .expect("challenge");
+    assert!(!line.starts_with(&ok), "expired client got {line:?}");
+}
+
+/// A client already in a room can refresh while its IP is at the room limit,
+/// but the IP still cannot open another room.
+#[tokio::test]
+async fn admitted_client_refreshes_at_ip_room_limit() {
+    let (relay, relay_sock) = setup().await;
+    let (c, addr) = client().await;
+    let room = unique_room("refresh-at-limit");
+    register_client(&relay, &relay_sock, &c, addr, &room).await;
+    relay.max_rooms_per_ip.store(1, Ordering::Relaxed);
+
+    inject(&relay, &relay_sock, &format!("REG {room}\n"), addr).await;
+    let line = read_line(&c, Duration::from_millis(500)).await.expect("OK");
+    assert!(
+        line.starts_with(&format!("REGD {room} OK ")),
+        "got {line:?}"
+    );
+
+    let (c2, addr2) = client().await;
+    let other = unique_room("refresh-at-limit-other");
+    inject(&relay, &relay_sock, &format!("REG {other}\n"), addr2).await;
+    expect_no_line(&c2, Duration::from_millis(50)).await;
+}
+
+/// Port of `TestPerPrefixClientCap_CookieAdmission`.
+#[tokio::test]
+async fn prefix_cap_holds_at_cookie_admission() {
+    let (relay, relay_sock) = setup().await;
+    relay.max_reg_rate.store(1000, Ordering::Relaxed);
+    let (c, addr) = client().await;
+    let room = unique_room("prefix-cap-admission");
+    register_client(&relay, &relay_sock, &c, addr, &room).await;
+    let mut waiting = Vec::new();
+    for _ in 0..8 {
+        let (c, addr) = client().await;
+        let cookie = request_cookie(&relay, &relay_sock, &c, addr, &room).await;
+        waiting.push((c, addr, cookie));
+    }
+    for (_, addr, cookie) in &waiting {
+        inject(
+            &relay,
+            &relay_sock,
+            &format!("REG {room} {cookie}\n"),
+            *addr,
+        )
+        .await;
+    }
+    let arc = relay.get_room_for_test(&room).expect("room");
+    let n = arc.lock().unwrap().udp_clients.len();
+    assert_eq!(n, relay.max_clients_per_prefix_per_room());
+}
+
+/// The relay-wide in-room budget spans rooms, does not affect the pre-cookie
+/// store, and is given back on removal and when a room is dropped.
+#[tokio::test]
+async fn in_room_pending_budget() {
+    let (relay, relay_sock) = setup().await;
+    relay.max_reg_rate.store(1000, Ordering::Relaxed);
+    relay.in_room_pending.max.store(2, Ordering::Relaxed);
+    let (rooms, now) = (
+        [unique_room("budget-a"), unique_room("budget-b")],
+        Instant::now(),
+    );
+    for room in &rooms {
+        insert_room_with_client(&relay, room, "1.2.3.4:5678", now, now);
+        let (c, addr) = client().await;
+        request_cookie(&relay, &relay_sock, &c, addr, room).await;
+    }
+    assert_eq!(relay.in_room_pending.total(), 2);
+
+    let (c, addr) = client().await;
+    inject(&relay, &relay_sock, &format!("REG {}\n", rooms[0]), addr).await;
+    expect_no_line(&c, Duration::from_millis(50)).await;
+    // A room that does not exist yet uses the other budget.
+    request_cookie(&relay, &relay_sock, &c, addr, &unique_room("budget-new")).await;
+
+    // Dropping a room releases its share.
+    let old = now - relay.reg_ttl() * 2;
+    let arc = relay.get_room_for_test(&rooms[1]).expect("room");
+    {
+        let mut e = arc.lock().unwrap();
+        e.udp_clients.clear();
+        e.t = old;
+    }
+    drop(arc);
+    run_cleanup_pass(&relay);
+    assert!(relay.get_room_for_test(&rooms[1]).is_none());
+    assert_eq!(relay.in_room_pending.total(), 1);
 }

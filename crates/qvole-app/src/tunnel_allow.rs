@@ -43,6 +43,9 @@ pub struct TunnelAllow {
     /// so the dial path can pin to allowed IPs without re-resolving the
     /// allowlist on every connection.
     forward_rules: Vec<IpRule>,
+    /// Set by [`TunnelAllow::resolve`]. Distinguishes "resolved to nothing"
+    /// (stays closed) from "never resolved" (Go `resolved`).
+    resolved: bool,
 }
 
 impl TunnelAllow {
@@ -86,6 +89,7 @@ impl TunnelAllow {
     /// wildcards are kept as-is. Call after `validate`.
     pub async fn resolve(&mut self) {
         self.forward_rules = build_forward_rules(&self.forward).await;
+        self.resolved = true;
     }
 
     /// Go `AllowsListen`: whether the peer may ask this side to listen on
@@ -128,7 +132,7 @@ impl TunnelAllow {
         // Go's lazy fallback (in `matchForwardIPs`): build the rules when
         // the caller constructed a TunnelAllow without Resolve() (e.g.
         // tests). Same behavior: rebuilt on every call until Resolve runs.
-        let rules = if self.forward_rules.is_empty() && !self.forward.is_empty() {
+        let rules = if !self.resolved {
             build_forward_rules(&self.forward).await
         } else {
             self.forward_rules.clone()
@@ -295,6 +299,7 @@ mod tests {
             listen: vec!["127.0.0.1:2222".into()],
             forward: vec![],
             forward_rules: vec![],
+            resolved: false,
         };
         assert!(
             listen_only.accepts(),
@@ -306,6 +311,7 @@ mod tests {
             listen: vec![],
             forward: vec!["localhost:80".into()],
             forward_rules: vec![],
+            resolved: false,
         };
         assert!(
             forward_only.accepts(),
@@ -328,24 +334,28 @@ mod tests {
                 listen: vec!["127.0.0.1:2222".into()],
                 forward: vec![],
                 forward_rules: vec![],
+                resolved: false,
             },
             TunnelAllow {
                 all: false,
                 listen: vec![":8081".into()],
                 forward: vec![],
                 forward_rules: vec![],
+                resolved: false,
             },
             TunnelAllow {
                 all: false,
                 listen: vec![],
                 forward: vec!["localhost:80".into()],
                 forward_rules: vec![],
+                resolved: false,
             },
             TunnelAllow {
                 all: false,
                 listen: vec![],
                 forward: vec!["[::1]:80".into()],
                 forward_rules: vec![],
+                resolved: false,
             },
         ];
         for a in &valid {
@@ -358,30 +368,35 @@ mod tests {
                 listen: vec!["8081".into()],
                 forward: vec![],
                 forward_rules: vec![],
+                resolved: false,
             },
             TunnelAllow {
                 all: false,
                 listen: vec!["localhost".into()],
                 forward: vec![],
                 forward_rules: vec![],
+                resolved: false,
             },
             TunnelAllow {
                 all: false,
                 listen: vec!["localhost:".into()],
                 forward: vec![],
                 forward_rules: vec![],
+                resolved: false,
             },
             TunnelAllow {
                 all: false,
                 listen: vec![],
                 forward: vec!["host:port:extra".into()],
                 forward_rules: vec![],
+                resolved: false,
             },
             TunnelAllow {
                 all: false,
                 listen: vec![],
                 forward: vec!["127.0.0.1:80".into(), "nonsense".into()],
                 forward_rules: vec![],
+                resolved: false,
             },
         ];
         for a in &invalid {
@@ -393,6 +408,7 @@ mod tests {
             listen: vec!["8081".into()],
             forward: vec!["bad".into()],
             forward_rules: vec![],
+            resolved: false,
         }
         .validate()
         .unwrap_err();
@@ -407,6 +423,7 @@ mod tests {
             listen: vec!["127.0.0.1:2222".into(), ":8081".into()],
             forward: vec![],
             forward_rules: vec![],
+            resolved: false,
         };
 
         let cases = [
@@ -448,6 +465,7 @@ mod tests {
             listen: vec![],
             forward: vec!["localhost:80".into(), "[::1]:443".into()],
             forward_rules: vec![],
+            resolved: false,
         };
 
         let cases = [
@@ -489,6 +507,7 @@ mod tests {
             listen: vec![],
             forward: vec!["192.0.2.5:8080".into()],
             forward_rules: vec![],
+            resolved: false,
         };
         let (ips, port, ok) = a.forward_ips("192.0.2.5:8080").await;
         assert!(ok, "exact match must be allowed");
@@ -513,6 +532,7 @@ mod tests {
             listen: vec![],
             forward: vec![":8080".into()],
             forward_rules: vec![],
+            resolved: false,
         };
         let (_, _, ok) = wc.forward_ips("192.0.2.9:8080").await;
         assert!(ok, "wildcard :port should allow any host on that port");
@@ -540,6 +560,7 @@ mod tests {
             listen: vec![],
             forward: vec!["127.0.0.1:8080".into()],
             forward_rules: vec![],
+            resolved: false,
         };
         a.resolve().await;
         let (ips, port, ok) = a.forward_ips("localhost:8080").await;
@@ -554,6 +575,25 @@ mod tests {
             ips.contains(&IpAddr::V4(std::net::Ipv4Addr::new(127, 0, 0, 1))),
             "alias allowed IPs = {ips:?}, want to include 127.0.0.1"
         );
+    }
+
+    /// An allowlist whose entries all failed to resolve at startup must not be
+    /// resolved again on the dial path.
+    #[tokio::test]
+    async fn unresolved_allowlist_stays_closed() {
+        let mut a = TunnelAllow {
+            forward: vec!["unresolvable.invalid:80".into()],
+            ..TunnelAllow::default()
+        };
+        a.resolve().await;
+        if !a.forward_rules.is_empty() {
+            eprintln!("skipping: resolver answers for .invalid names");
+            return;
+        }
+        // Stand in for the same name starting to resolve later.
+        a.forward = vec!["127.0.0.1:80".into()];
+        let (ips, _, ok) = a.forward_ips("127.0.0.1:80").await;
+        assert!(!ok, "allowed {ips:?} after startup resolution failed");
     }
 
     #[test]

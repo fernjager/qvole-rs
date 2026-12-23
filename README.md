@@ -27,8 +27,8 @@ forwarding, designed to compose with the tools you already use.
 This port is wire-compatible with the Go implementation and mirrors its layout
 module for module. It targets Linux and macOS; Windows is not supported.
 
-Initial baseline: qvole-go
-[`v0.3.0`](https://github.com/fernjager/qvole/releases/tag/v0.3.0).
+Baseline: qvole-go
+[`v0.4.0`](https://github.com/fernjager/qvole/releases/tag/v0.4.0).
 
 ## Quick Start
 
@@ -124,11 +124,15 @@ over Go.
 
 > **December 2026:** NSA, NIST, Anthropic and OpenAI have warned of newly found
 > weaknesses in widely used public-key algorithms. 256-bit elliptic curves such
-> as P-256 are suspected but not confirmed. In response, protocol 0.3 moves
-> SPAKE2 and the certificates to P-384, and data encryption relies on ML-KEM,
-> which is stated to be unaffected. Generated codes remain the safest choice.
+> as P-256 are suspected but not confirmed. Since protocol 0.3, SPAKE2 and
+> the certificates use P-384, and data encryption relies on ML-KEM, which is
+> stated to be unaffected. Generated codes remain the safest choice.
 > See the upstream
 > [SECURITY.md](https://github.com/fernjager/qvole/blob/main/SECURITY.md#post-quantum-and-elliptic-curve-status).
+
+Both peers must run 0.4: protocol 0.4 does not connect to 0.3 or earlier, in
+either implementation. If you set your own code instead of using a generated one,
+make it long and random (for example `openssl rand -hex 16`).
 
 ## Limitations
 
@@ -191,17 +195,17 @@ macOS (Apple Silicon).
 
 ### Wire compatibility
 
-The relay protocol, ALPN (`qvole-v0.3`), TLS 1.3 settings (including the
+The relay protocol, ALPN (`qvole-v0.4`), TLS 1.3 settings (including the
 `X25519MLKEM768`-only key exchange and ECDSA P-384 certificates), SPAKE2/P-384
-exchange, and SHA-256 certificate-fingerprint pinning all match the Go
-implementation (protocol 0.3). The SPAKE2 golden vectors in
+exchange, room derivation, and SHA-256 certificate-fingerprint pinning all match
+the Go implementation (protocol 0.4). The SPAKE2 golden vectors in
 `crates/qvole-spake2/src/tests.rs` are the ones pinned by Go's
-`TestSPAKE2_GoldenVectors`. Certificate serial numbers differ from Go's random 128-bit
+`TestSPAKE2_GoldenVectors` and `TestRoomID_GoldenVectors`. Certificate serial numbers differ from Go's random 128-bit
 serial, which is not observable under fingerprint pinning.
 
 ### Behavioral differences from the pinned Go reference
 
-As of the v0.3.0 baseline, the relay hardening, `exec` stdin half-close,
+As of the v0.4.0 baseline, the relay limits, `exec` stdin half-close,
 `PasswordToScalar`, `pipe` stats teardown, and atomic `Debug` fixes are present
 in both implementations, so they are no longer differences.
 
@@ -264,7 +268,7 @@ value. The points below are relative to the **pinned reference commit** above.
   wire change.
 - **Lockstep maintenance.** The port tracks a pinned Go commit, so protocol or
   behavior changes must be carried across both codebases by hand. At the
-  v0.3.0 baseline the two are behaviorally aligned except for the
+  v0.4.0 baseline the two are behaviorally aligned except for the
   stream-announcement asymmetry above.
 
 In short: prefer the Go implementation for cross-platform use, prebuilt

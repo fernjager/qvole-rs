@@ -2,12 +2,12 @@
 //! crate-private helpers, so they live inside the crate (Go equivalents are
 //! package tests in `spake2/spake2_test.go` and `internal/util/code_test.go`).
 
-use crate::code::{generate_code, is_generated_code, nameplate, rand_int};
+use crate::code::{generate_code, is_generated_code, nameplate, nameplate_for_key, rand_int};
 use crate::spake2::bytes48;
 use crate::spake2::{
-    MOD_P, ORDER_N, POINT_LEN, WIDE_LEN, affine_coords, compute_confirm, compute_weierstrass_y,
-    derive_session_key, generator_points, new_state, new_state_with_scalars, password_to_scalar,
-    point_from_xy, verify_confirm, zero_bytes,
+    MOD_P, ORDER_N, POINT_LEN, PasswordKey, WIDE_LEN, affine_coords, compute_confirm,
+    compute_weierstrass_y, derive_session_key, generator_points, new_state, new_state_with_scalars,
+    password_to_scalar, point_from_xy, verify_confirm, zero_bytes,
 };
 use crate::words::code_words;
 use p384::elliptic_curve::ff::Field;
@@ -265,13 +265,19 @@ fn test_nameplate_five_digit_prefix() {
 /// Port of `TestNameplate_NoDash`.
 #[test]
 fn test_nameplate_no_dash() {
-    assert_eq!(nameplate("hello"), "870dcb1f");
+    if std::env::var("QVOLE_KDF_ITERATIONS").is_ok() {
+        return;
+    }
+    assert_eq!(nameplate("hello"), "8aed2ca6");
 }
 
 /// Port of `TestNameplate_Empty`.
 #[test]
 fn test_nameplate_empty() {
-    assert_eq!(nameplate(""), "72786c0e");
+    if std::env::var("QVOLE_KDF_ITERATIONS").is_ok() {
+        return;
+    }
+    assert_eq!(nameplate(""), "fd2b8d8a");
 }
 
 /// Port of `TestNameplate_GeneratedCodeRe`.
@@ -563,4 +569,33 @@ fn test_sqrt_exponent_matches_modulus() {
     use p384::elliptic_curve::bigint::U384 as U;
     let expected = MOD_P.wrapping_add(&U::ONE).shr_vartime(2);
     assert_eq!(crate::spake2::sqrt_exp(), expected);
+}
+
+/// Protocol 0.4 room identifiers, pinned to the same values in the Go
+/// reference (`TestRoomID_GoldenVectors`).
+#[test]
+fn test_room_id_golden_vectors_match_go_reference() {
+    // The vectors assume the default 600000 KDF iterations (as in Go).
+    if std::env::var("QVOLE_KDF_ITERATIONS").is_ok() {
+        return;
+    }
+    for (pw, want) in [
+        ("", "fd2b8d8a"),
+        ("hello", "8aed2ca6"),
+        ("my-secret-code", "763b9328"),
+        ("0123456789abcdef0123456789abcdef", "e09b7901"),
+    ] {
+        assert_eq!(PasswordKey::new(pw).room_id(), want, "room id of {pw:?}");
+    }
+}
+
+/// Port of `TestPasswordKey_MatchesDirectDerivation`.
+#[test]
+fn test_password_key_matches_direct_derivation() {
+    let pw = "password-key-test";
+    let key = PasswordKey::new(pw);
+    let state = key.new_state().unwrap();
+    assert_eq!(state.pw_scalar, password_to_scalar(pw));
+    assert_eq!(nameplate_for_key(pw, &key), nameplate(pw));
+    assert_eq!(nameplate_for_key("1234-a-b-c", &key), "1234");
 }

@@ -13,9 +13,9 @@ pub mod spake2;
 pub mod words;
 
 pub use spake2::{
-    State, compute_confirm, compute_weierstrass_y, decrypt_metadata, derive_session_key,
-    encrypt_metadata, hash_to_curve, new_state, password_to_scalar, session_aad, verify_confirm,
-    zero_bytes,
+    PasswordKey, State, compute_confirm, compute_weierstrass_y, decrypt_metadata,
+    derive_session_key, encrypt_metadata, hash_to_curve, new_state, password_to_scalar,
+    session_aad, verify_confirm, zero_bytes,
 };
 
 /// Errors from the SPAKE2 and code-generation layers.

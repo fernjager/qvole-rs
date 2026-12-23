@@ -3,6 +3,7 @@
 
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv6Addr, SocketAddr};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -158,37 +159,78 @@ pub struct PendingReg {
     pub resolved_addr: SocketAddr,
 }
 
+/// Relay-wide budget for in-room pending registrations, shared by all rooms
+/// and separate from the pre-cookie pending store (Go `inRoomPendingTotal` /
+/// `maxInRoomPending`).
+#[derive(Debug)]
+pub struct InRoomPending {
+    total: AtomicUsize,
+    pub max: AtomicUsize,
+}
+
+impl InRoomPending {
+    pub fn new(max: usize) -> Self {
+        Self {
+            total: AtomicUsize::new(0),
+            max: AtomicUsize::new(max),
+        }
+    }
+
+    pub fn total(&self) -> usize {
+        self.total.load(Ordering::Relaxed)
+    }
+
+    /// Takes one slot, or returns `false` when the budget is used up.
+    fn reserve(&self) -> bool {
+        if self.total.fetch_add(1, Ordering::Relaxed) < self.max.load(Ordering::Relaxed) {
+            return true;
+        }
+        self.release(1);
+        false
+    }
+
+    fn release(&self, n: usize) {
+        self.total.fetch_sub(n, Ordering::Relaxed);
+    }
+}
+
 /// Port of `roomEntry`.
 #[derive(Debug)]
 pub struct RoomEntry {
     pub udp_clients: HashMap<String, UdpClient>,
-    pub pending: HashMap<String, PendingReg>,
+    pending: HashMap<String, PendingReg>,
     /// Per-IP in-room pending counts, maintained alongside `pending` so
     /// `pending_count_for_ip` is O(1) (Go `pendingByIP`).
-    pub pending_by_ip: HashMap<IpAddr, usize>,
+    pending_by_ip: HashMap<IpAddr, usize>,
+    /// Relay-wide budget; released for whatever is left when the room drops.
+    in_room_pending: Arc<InRoomPending>,
     pub t: Instant,
 }
 
-impl Default for RoomEntry {
-    fn default() -> Self {
-        Self::new()
+impl Drop for RoomEntry {
+    fn drop(&mut self) {
+        self.in_room_pending.release(self.pending.len());
     }
 }
 
 impl RoomEntry {
-    pub fn new() -> Self {
+    pub fn new(in_room_pending: Arc<InRoomPending>) -> Self {
         Self {
             udp_clients: HashMap::new(),
             pending: HashMap::new(),
             pending_by_ip: HashMap::new(),
+            in_room_pending,
             t: Instant::now(),
         }
     }
 
     /// Insert an in-room pending registration, keeping the per-IP count in
-    /// sync (Go `(*roomEntry).addPending`).
+    /// sync (Go `(*roomEntry).addPending`). Returns `false` when the room or
+    /// the relay-wide in-room budget is full.
     pub fn add_pending(&mut self, src: &str, p: PendingReg, max_per_room: usize) -> bool {
-        if !self.pending.contains_key(src) && self.pending.len() >= max_per_room {
+        if !self.pending.contains_key(src)
+            && (self.pending.len() >= max_per_room || !self.in_room_pending.reserve())
+        {
             return false;
         }
         let ip = ip_key(src.parse().expect("pending source addr is valid"));
@@ -198,11 +240,22 @@ impl RoomEntry {
         true
     }
 
+    /// Number of in-room pending registrations.
+    pub fn pending_len(&self) -> usize {
+        self.pending.len()
+    }
+
+    /// The pending registration for `src`, if any.
+    pub fn pending_mut(&mut self, src: &str) -> Option<&mut PendingReg> {
+        self.pending.get_mut(src)
+    }
+
     /// Remove an in-room pending registration, keeping the per-IP count in
     /// sync (Go `(*roomEntry).removePending`).
     pub fn remove_pending(&mut self, src: &str) -> Option<PendingReg> {
         let removed = self.pending.remove(src);
         if removed.is_some() {
+            self.in_room_pending.release(1);
             let ip = ip_key(src.parse().expect("pending source addr is valid"));
             if let Some(c) = self.pending_by_ip.get_mut(&ip) {
                 *c = c.saturating_sub(1);
@@ -400,6 +453,8 @@ impl DropLogLimiter {
 /// Mirrors the Go handler's terminal `sendREGD` / `sendRegChallenge` calls.
 #[derive(Debug, PartialEq, Clone)]
 pub enum RegAction {
+    /// Handle the packet as a cookieless REG.
+    Initial,
     /// Send `REGD <room> OK <src>\n` to the client.
     Regd,
     /// Send a `REGD <room> <cookie-hex>\n` challenge.

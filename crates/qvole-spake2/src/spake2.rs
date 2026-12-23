@@ -3,7 +3,7 @@
 //! Port of `spake2/spake2.go` from the Go reference
 //! (commit `8f8ee569bbfc8ab4575ebd7094cf02fe492412e0`).
 //!
-//! Protocol 0.3: SPAKE2 over NIST P-384 (moved from P-256 after the December
+//! Since protocol 0.3: SPAKE2 over NIST P-384 (moved from P-256 after the December
 //! 2026 warnings about 256-bit elliptic curves).
 //!
 //! Go uses `crypto/elliptic` (big.Int, not fully constant-time scalar
@@ -213,37 +213,102 @@ fn n_generator() -> &'static AffinePoint {
     N.get_or_init(|| hash_to_curve(N_SEED))
 }
 
-/// Maps a password to a scalar in [1, N-1] via PBKDF2-HMAC-SHA512 (one 64-byte
-/// block, reduced mod N with negligible bias) with domain separation and
-/// tunable iterations. Never returns zero. If the initial
-/// derivation maps to zero, it retries with a counter appended to the input
-/// (deterministic, both peers iterate identically).
+/// HKDF label separating the relay room identifier from the SPAKE2 password
+/// scalar, which come from the same PBKDF2 output (Go: `nameplateInfo`).
+const NAMEPLATE_INFO: &[u8] = b"qvole-nameplate-v2";
+
+/// Byte length of a room identifier derived from a code (Go: `roomIDLen`).
+const ROOM_ID_LEN: usize = 4;
+
+/// The values derived from one PBKDF2 run over a password: the SPAKE2 password
+/// scalar and the relay room identifier. Deriving both from the stretched
+/// output means the public room identifier cannot be used to test password
+/// guesses more cheaply than the KDF allows, and a connection still pays for
+/// the KDF only once. Zeroed on drop.
+///
+/// Port of `PasswordKey`.
+pub struct PasswordKey {
+    scalar: Scalar,
+    room_id: [u8; ROOM_ID_LEN],
+}
+
+impl PasswordKey {
+    /// Stretches `password` with PBKDF2-HMAC-SHA512 (one 64-byte block) using
+    /// domain separation and tunable iterations.
+    ///
+    /// The scalar is the output reduced mod N (negligible bias) and is never
+    /// zero: if the initial derivation maps to zero, it retries with a counter
+    /// appended to the input (deterministic, both peers iterate identically).
+    /// The room identifier always comes from the first derivation.
+    ///
+    /// Port of `NewPasswordKey`.
+    pub fn new(password: &str) -> Self {
+        let mut pw_bytes = PW_PREFIX.to_vec();
+        pw_bytes.extend_from_slice(password.as_bytes());
+        let mut room_id = [0u8; ROOM_ID_LEN];
+        let mut counter: u64 = 0;
+        loop {
+            let mut input = pw_bytes.clone();
+            if counter > 0 {
+                input.extend_from_slice(&counter.to_be_bytes());
+            }
+            let mut h = [0u8; WIDE_LEN];
+            pbkdf2::pbkdf2_hmac::<Sha512>(&input, PW_SALT, kdf_iterations(), &mut h);
+            input.zeroize();
+            if counter == 0 {
+                Hkdf::<Sha256>::new(None, &h)
+                    .expand(NAMEPLATE_INFO, &mut room_id)
+                    .expect("four bytes is a valid HKDF output length");
+            }
+            let scalar = reduce_wide_mod_n(&h);
+            h.zeroize();
+            if !scalar.is_zero_vartime() {
+                pw_bytes.zeroize();
+                return Self { scalar, room_id };
+            }
+            counter += 1;
+        }
+    }
+
+    /// The relay room identifier: 8 lowercase hex characters (Go: `RoomID`).
+    pub fn room_id(&self) -> String {
+        self.room_id.iter().map(|b| format!("{b:02x}")).collect()
+    }
+
+    /// Like [`new_state`], but reuses this key instead of running the KDF
+    /// again. Port of `(*PasswordKey).NewState`.
+    pub fn new_state(&self) -> Result<State, Error> {
+        let mut priv_m = [0u8; WIDE_LEN];
+        rand::rngs::SysRng
+            .try_fill_bytes(&mut priv_m)
+            .expect("operating system RNG failed");
+        let mut priv_n = [0u8; WIDE_LEN];
+        rand::rngs::SysRng
+            .try_fill_bytes(&mut priv_n)
+            .expect("operating system RNG failed");
+
+        let scalar_m = reduce_wide_mod_n(&priv_m);
+        let scalar_n = reduce_wide_mod_n(&priv_n);
+
+        let state = state_from_scalars(&self.scalar, &scalar_m, &scalar_n);
+        priv_m.zeroize();
+        priv_n.zeroize();
+        Ok(state)
+    }
+}
+
+impl Drop for PasswordKey {
+    fn drop(&mut self) {
+        self.scalar.zeroize();
+    }
+}
+
+/// Maps a password to a scalar in [1, N-1]. See [`PasswordKey::new`] for the
+/// derivation.
 ///
 /// Port of `PasswordToScalar`.
 pub fn password_to_scalar(password: &str) -> Scalar {
-    let mut pw_bytes = PW_PREFIX.to_vec();
-    pw_bytes.extend_from_slice(password.as_bytes());
-    let salt = PW_SALT;
-    let mut counter: u64 = 0;
-    loop {
-        let mut input = if counter == 0 {
-            pw_bytes.clone()
-        } else {
-            let mut v = pw_bytes.clone();
-            v.extend_from_slice(&counter.to_be_bytes());
-            v
-        };
-        let mut h = [0u8; WIDE_LEN];
-        pbkdf2::pbkdf2_hmac::<Sha512>(&input, salt, kdf_iterations(), &mut h);
-        input.zeroize();
-        let s = reduce_wide_mod_n(&h);
-        h.zeroize();
-        if !s.is_zero_vartime() {
-            pw_bytes.zeroize();
-            return s;
-        }
-        counter += 1;
-    }
+    PasswordKey::new(password).scalar
 }
 
 /// `g * scalar` for an affine generator point. Port of `generatorScalar`.
@@ -279,39 +344,22 @@ pub struct State {
 ///
 /// Port of `NewState`.
 pub fn new_state(password: &str) -> Result<State, Error> {
-    let mut priv_m = [0u8; WIDE_LEN];
-    rand::rngs::SysRng
-        .try_fill_bytes(&mut priv_m)
-        .expect("operating system RNG failed");
-    let mut priv_n = [0u8; WIDE_LEN];
-    rand::rngs::SysRng
-        .try_fill_bytes(&mut priv_n)
-        .expect("operating system RNG failed");
-
-    let scalar_m = reduce_wide_mod_n(&priv_m);
-    let scalar_n = reduce_wide_mod_n(&priv_n);
-
-    let state = state_from_scalars(password, &scalar_m, &scalar_n);
-    priv_m.zeroize();
-    priv_n.zeroize();
-    Ok(state)
+    PasswordKey::new(password).new_state()
 }
 
 /// Core state construction from reduced ephemeral scalars.
-fn state_from_scalars(password: &str, scalar_m: &Scalar, scalar_n: &Scalar) -> State {
-    let pw_scalar = password_to_scalar(password);
-
+fn state_from_scalars(pw_scalar: &Scalar, scalar_m: &Scalar, scalar_n: &Scalar) -> State {
     let pub_m = generator_scalar(base_generator(), scalar_m);
     let pub_n = generator_scalar(base_generator(), scalar_n);
 
-    let bm = generator_scalar(m_generator(), &pw_scalar);
+    let bm = generator_scalar(m_generator(), pw_scalar);
     let (blinded_mx, blinded_my) = add_affine(&pub_m, &bm);
 
-    let bn = generator_scalar(n_generator(), &pw_scalar);
+    let bn = generator_scalar(n_generator(), pw_scalar);
     let (blinded_nx, blinded_ny) = add_affine(&pub_n, &bn);
 
     State {
-        pw_scalar,
+        pw_scalar: *pw_scalar,
         scalar_m: *scalar_m,
         scalar_n: *scalar_n,
         blinded_m: (blinded_mx, blinded_my),
@@ -330,7 +378,11 @@ pub fn new_state_with_scalars(
 ) -> Result<State, Error> {
     let scalar_m = reduce_wide_mod_n(r_m);
     let scalar_n = reduce_wide_mod_n(r_n);
-    Ok(state_from_scalars(password, &scalar_m, &scalar_n))
+    Ok(state_from_scalars(
+        &password_to_scalar(password),
+        &scalar_m,
+        &scalar_n,
+    ))
 }
 
 /// P-384 base point `G` (Go: `curve.ScalarBaseMult` over the standard
