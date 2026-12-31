@@ -1002,7 +1002,7 @@ dependencies = [
 
 [[package]]
 name = "qvole-app"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "bytes",
  "quinn",
@@ -1015,7 +1015,7 @@ dependencies = [
 
 [[package]]
 name = "qvole-bin"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "qvole-app",
  "qvole-protocol",
@@ -1027,7 +1027,7 @@ dependencies = [
 
 [[package]]
 name = "qvole-protocol"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "quinn",
  "qvole-spake2",
@@ -1049,7 +1049,7 @@ dependencies = [
 
 [[package]]
 name = "qvole-relay"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "flume",
  "qvole-protocol",
@@ -1060,7 +1060,7 @@ dependencies = [
 
 [[package]]
 name = "qvole-spake2"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "aes-gcm",
  "hex",

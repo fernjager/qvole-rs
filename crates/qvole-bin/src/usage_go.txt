@@ -1,4 +1,4 @@
-qvole 0.4.0: Fast tunnels over QUIC, burrowed through NATs.
+qvole 0.4.1: Fast tunnels over QUIC, burrowed through NATs.
 
 Commands:
 

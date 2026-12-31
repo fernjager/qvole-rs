@@ -122,6 +122,14 @@ impl TunnelAllow {
         let Some((host, port)) = split_host_port(addr) else {
             return (Vec::new(), String::new(), false);
         };
+        // Nothing can match: reject before resolving, so a peer cannot make
+        // this side look up names of its choosing when no forward target is
+        // allowed.
+        if !self.all
+            && (self.forward.is_empty() || (self.resolved && self.forward_rules.is_empty()))
+        {
+            return (Vec::new(), String::new(), false);
+        }
         let all = resolve_all_ips(&host).await;
         if all.is_empty() {
             return (Vec::new(), String::new(), false);

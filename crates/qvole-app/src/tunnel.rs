@@ -874,7 +874,9 @@ async fn handle_tunnel_stream_with_timeout(
     // `send` is FINned by its drop on every exit (Go `defer stream.Close()`).
     let mut header = [0u8; 2];
     let read_res = timeout(STREAM_HEADER_TIMEOUT, recv.read_exact(&mut header)).await;
-    if read_res.is_err() || read_res.as_ref().is_err() {
+    // Drop the stream on a timeout (outer error) and on a short read, i.e.
+    // a FIN or reset before both header bytes arrived (inner error).
+    if !matches!(read_res, Ok(Ok(()))) {
         return;
     }
     let idx = u16::from_be_bytes(header) as usize;

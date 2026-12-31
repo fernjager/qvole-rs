@@ -235,9 +235,15 @@ pub enum ExchangeError {
 #[must_use]
 pub fn trim_ascii(b: &[u8]) -> &[u8] {
     const WS: &[u8] = b" \t\n\x0b\x0c\r";
-    let start = b.iter().take_while(|c| WS.contains(c)).count();
-    let end = b.iter().rev().take_while(|c| WS.contains(c)).count();
-    &b[start..b.len() - end]
+    // An all-whitespace input has no non-whitespace byte: both ends collapse
+    // to an empty slice (counting from each end separately would overlap and
+    // panic on input such as "\n", which the untrusted relay can send).
+    let start = b.iter().position(|c| !WS.contains(c)).unwrap_or(b.len());
+    let end = b
+        .iter()
+        .rposition(|c| !WS.contains(c))
+        .map_or(start, |i| i + 1);
+    &b[start..end]
 }
 
 /// Result of processing a peer SPAKE2 payload (Go `processSpakeMsg` outputs).

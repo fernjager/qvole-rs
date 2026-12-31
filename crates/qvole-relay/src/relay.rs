@@ -1374,6 +1374,13 @@ impl Relay {
                                 .lock()
                                 .expect("drop limiter poisoned")
                                 .cleanup_stale(DROP_LOG_INTERVAL * 2);
+                            // Pending registrations expire after the pending
+                            // TTL (5 s). Purge them on this tick, not the
+                            // room tick: left for a minute, expired entries
+                            // keep counting against the pending budgets, so a
+                            // slow flood could hold those full and lock out
+                            // new registrations.
+                            relay.remove_stale_pending_regs(Instant::now());
                         }
                         _ = room_tick.tick() => {
                             let now = Instant::now();
@@ -1390,7 +1397,6 @@ impl Relay {
                             if evicted > 0 {
                                 relay.total_room_count.fetch_sub(evicted, Ordering::Relaxed);
                             }
-                            relay.remove_stale_pending_regs(Instant::now());
                         }
                     }
                 }

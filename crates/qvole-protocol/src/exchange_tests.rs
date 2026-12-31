@@ -777,3 +777,14 @@ async fn register_and_exchange_candidate_cap_bounds_guesses() {
         confirms.len()
     );
 }
+
+/// A datagram of only whitespace (which the untrusted relay can send) must
+/// trim to empty, not panic.
+#[test]
+fn trim_ascii_all_whitespace() {
+    assert_eq!(trim_ascii(b""), b"");
+    assert_eq!(trim_ascii(b"\n"), b"");
+    assert_eq!(trim_ascii(b" \t\r\n"), b"");
+    assert_eq!(trim_ascii(b"  REGD x \n"), b"REGD x");
+    assert_eq!(trim_ascii(b"a"), b"a");
+}
